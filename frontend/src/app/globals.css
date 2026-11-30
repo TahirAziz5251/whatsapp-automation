@@ -5,6 +5,57 @@
 :root {
   --foreground-rgb: 15, 23, 42;
   --background-rgb: 248, 250, 252;
+
+  /* Clinical Teal Reception Design System (--gt-*) */
+  --gt-sidebar: #0B3B3A;
+  --gt-sidebar-text: #B7DDD8;
+  --gt-sidebar-active-bg: #115E59;
+  --gt-sidebar-accent: #5EEAD4;
+  --gt-sidebar-muted: #8CC7BF;
+  --gt-sidebar-line: #1F6F68;
+  --gt-primary: #0F766E;
+  --gt-primary-deep: #005C55;
+  --gt-primary-50: #F0FDFA;
+  --gt-primary-100: #CCFBF1;
+  --gt-primary-300: #5EEAD4;
+  --gt-ink: #14201F;
+  --gt-muted: #5B6B6A;
+  --gt-line: #E3ECEA;
+  --gt-canvas: #F3F8F7;
+  --gt-surface: #FFFFFF;
+  --gt-surface-low: #F0F5F4;
+  --gt-surface-high: #E4E9E8;
+  --gt-success: #15803D;
+  --gt-success-bg: #DCFCE7;
+  --gt-warn: #B45309;
+  --gt-warn-bg: #FEF3C7;
+  --gt-info: #1D4ED8;
+  --gt-info-bg: #DBEAFE;
+  --gt-progress: #6D28D9;
+  --gt-progress-bg: #EDE9FE;
+  --gt-danger: #B91C1C;
+  --gt-danger-bg: #FEE2E2;
+  --gt-neutral: #475569;
+  --gt-neutral-bg: #E2E8F0;
+  --gt-badge-red: #DC2626;
+  --gt-badge-blue: #2563EB;
+  --gt-badge-amber: #F59E0B;
+  --gt-badge-amber-ink: #1F2937;
+  --gt-focus: #2563EB;
+  --gt-branch-1: #34D399;
+  --gt-branch-2: #60A5FA;
+  --gt-branch-3: #FBBF24;
+  --gt-branch-4: #F472B6;
+  --gt-branch-5: #A78BFA;
+  --gt-branch-6: #FB923C;
+  --gt-branch-7: #22D3EE;
+  --gt-branch-8: #A3E635;
+  --gt-shadow-drawer: 0 12px 32px rgba(11, 59, 58, 0.18);
+  --gt-shadow-modal: 0 20px 48px rgba(11, 59, 58, 0.28);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .dark {

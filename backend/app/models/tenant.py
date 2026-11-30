@@ -41,6 +41,7 @@ class ChannelConnection(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), nullable=False)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     channel_type = Column(String(30), nullable=False) # 'META_CLOUD_API', 'EVOLUTION_GO'
     phone_number_id = Column(String(100), nullable=False)
     display_phone_number = Column(String(50), nullable=False)

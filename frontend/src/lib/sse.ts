@@ -10,6 +10,12 @@ export function useClinicSSE(
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [lastEvent, setLastEvent] = useState<{ event: string; data: any; timestamp: number } | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const onEventRef = useRef<typeof onEvent>(onEvent);
+
+  // Keep latest handler without recreating the EventSource connection on parent renders
+  useEffect(() => {
+    onEventRef.current = onEvent;
+  }, [onEvent]);
 
   useEffect(() => {
     const apiBase = getApiBase();
@@ -30,8 +36,8 @@ export function useClinicSSE(
         const parsed = JSON.parse(e.data);
         const item = { event, data: parsed, timestamp: Date.now() };
         setLastEvent(item);
-        if (onEvent) {
-          onEvent(event, parsed);
+        if (onEventRef.current) {
+          onEventRef.current(event, parsed);
         }
       } catch (err) {
         console.error("SSE JSON parse error:", err);
@@ -48,17 +54,20 @@ export function useClinicSSE(
       "CONSULTATION_STARTED",
       "CONSULTATION_COMPLETED",
       "DELAY_BROADCASTED",
-      "QUEUE_UPDATED"
+      "DOCTOR_BREAK_TOGGLED",
+      "FOLLOW_UP_TASK_ASSIGNED",
+      "QUEUE_UPDATED",
+      "BRANCH_UPDATED",
     ];
 
-    events.forEach(eventName => {
+    events.forEach((eventName) => {
       es.addEventListener(eventName, (e: MessageEvent) => handleEvent(eventName, e));
     });
 
     return () => {
       es.close();
     };
-  }, [tenantId, onEvent]);
+  }, [tenantId]);
 
   return { isConnected, lastEvent };
 }

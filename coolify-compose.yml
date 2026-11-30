@@ -1,0 +1,172 @@
+version: "3.8"
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. POSTGRESQL 18 + PGVECTOR (Multi-Tenant Schema with RLS)
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: bizflow-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-Tahir@4321}
+      POSTGRES_DB: ${POSTGRES_DB:-platform_db}
+      TZ: Asia/Karachi
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/phase1_core_saas_schema.sql:/docker-entrypoint-initdb.d/01_phase1.sql:ro
+      - ./database/phase4_clinic_schema.sql:/docker-entrypoint-initdb.d/02_phase4.sql:ro
+      - ./database/phase6_billing_and_metering.sql:/docker-entrypoint-initdb.d/03_phase6.sql:ro
+      - ./database/seed_3_clinic_tenants.sql:/docker-entrypoint-initdb.d/04_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d platform_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bizflow-network
+
+  # ----------------------------------------------------------------------------
+  # 2. REDIS (Caching, Mutex Locks & Rate Limiting)
+  # ----------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: bizflow-redis
+    restart: always
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bizflow-network
+
+  # ----------------------------------------------------------------------------
+  # 3. FASTAPI BACKEND CORE & AI SUPERVISOR (Port 8000)
+  # ----------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: bizflow-backend
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      POSTGRES_SERVER: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${RUNTIME_USER:-bizflow_runtime}
+      POSTGRES_PASSWORD: ${RUNTIME_PASSWORD:-bizflow_secure_runtime_2026}
+      POSTGRES_DB: platform_db
+      SECRET_KEY: ${SECRET_KEY:-bizflow_dev_secret_key_change_in_production_2026}
+      GROQ_API_KEY: ${GROQ_API_KEY:-gsk_placeholder_key}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      REDIS_URL: redis://redis:6379/0
+      EVOLUTION_API_URL: http://evolution-go:4000
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-bizflow_evolution_api_key_2026}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - bizflow-network
+
+  # ----------------------------------------------------------------------------
+  # 4. NEXT.JS 14 WEB DASHBOARDS (Port 3000)
+  # ----------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: bizflow-frontend
+    restart: always
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://192.168.1.31:8000/api/v1}
+      NEXT_PUBLIC_TENANT_ID: ${NEXT_PUBLIC_TENANT_ID:-11111111-1111-1111-1111-111111111111}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - bizflow-network
+
+  # ----------------------------------------------------------------------------
+  # 5. EVOLUTION GO WHATSAPP GATEWAY (Port 4000)
+  # ----------------------------------------------------------------------------
+  evolution-go:
+    image: evoapicloud/evolution-go:latest
+    container_name: bizflow-evolution-go
+    restart: always
+    ports:
+      - "4000:4000"
+    environment:
+      SERVER_PORT: 4000
+      CLIENT_NAME: "bizflow-production"
+      GLOBAL_API_KEY: ${EVOLUTION_API_KEY:-bizflow_evolution_api_key_2026}
+      POSTGRES_AUTH_DB: "postgresql://postgres:${POSTGRES_PASSWORD:-Tahir@4321}@postgres:5432/platform_db?sslmode=disable"
+    volumes:
+      - evolution_data:/app/dbdata
+      - evolution_logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/server/ok"]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 20s
+    networks:
+      - bizflow-network
+
+  # ----------------------------------------------------------------------------
+  # 6. N8N WORKFLOW ENGINE (Port 5678)
+  # ----------------------------------------------------------------------------
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: bizflow-n8n
+    restart: always
+    ports:
+      - "5678:5678"
+    environment:
+      N8N_PORT: 5678
+      N8N_HOST: 0.0.0.0
+      WEBHOOK_URL: http://${SERVER_IP:-192.168.1.31}:5678/
+      NODE_FUNCTION_ALLOW_EXTERNAL: "pg,ioredis"
+      EXECUTIONS_DATA_PRUNE: "true"
+      GENERIC_TIMEZONE: "Asia/Karachi"
+      TZ: "Asia/Karachi"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - bizflow-network
+
+volumes:
+  postgres_data:
+  redis_data:
+  evolution_data:
+  evolution_logs:
+  n8n_data:
+
+networks:
+  bizflow-network:
+    driver: bridge

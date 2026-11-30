@@ -5,11 +5,39 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
+class ClinicBranch(Base):
+    __tablename__ = "clinic_branches"
+
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code = Column(String(16), nullable=False)
+    slug = Column(String(64), nullable=False)
+    name = Column(String(120), nullable=False)
+    color_token = Column(String(32), nullable=False, default="--gt-branch-1")
+    color_hex = Column(String(16), nullable=False, default="#34D399")
+    address = Column(Text, nullable=True)
+    phone = Column(String(50), nullable=True)
+    timezone = Column(String(50), nullable=False, default="Asia/Karachi")
+    hours_label = Column(String(100), nullable=False, default="09:00 AM - 08:00 PM")
+    is_open = Column(Boolean, default=True)
+    is_default = Column(Boolean, default=False)
+    status = Column(String(20), nullable=False, default="ACTIVE")
+    token_prefix = Column(String(10), nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "slug", name="uq_tenant_branch_slug"),
+        UniqueConstraint("tenant_id", "code", name="uq_tenant_branch_code"),
+    )
+
+
 class ClinicDoctor(Base):
     __tablename__ = "clinic_doctors"
 
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     name = Column(String(100), nullable=False)
     specialty = Column(String(100), nullable=False)
     qualification = Column(String(100), nullable=True)
@@ -29,6 +57,7 @@ class ClinicDoctorSchedule(Base):
 
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     doctor_id = Column(UUID(as_uuid=True), nullable=False)
     day_of_week = Column(String(20), nullable=False)
     start_time = Column(Time, nullable=False)
@@ -54,6 +83,7 @@ class ClinicAppointment(Base):
 
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     appointment_number = Column(String(50), nullable=False)
     contact_id = Column(UUID(as_uuid=True), nullable=False)
     doctor_id = Column(UUID(as_uuid=True), nullable=False)
@@ -98,6 +128,7 @@ class ClinicLiveQueue(Base):
 
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     doctor_id = Column(UUID(as_uuid=True), nullable=False)
     queue_date = Column(Date, nullable=False, default=date.today)
     current_serving_token = Column(String(30), nullable=True)

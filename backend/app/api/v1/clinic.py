@@ -21,7 +21,14 @@ from app.services.clinic_service import (
     get_patient_ticket_db,
     cancel_appointment_db,
     reschedule_appointment_db,
-    get_owner_analytics_db
+    get_owner_analytics_db,
+    get_clinic_context_db,
+    list_appointments_db,
+    get_reception_dashboard_summary_db,
+    get_live_queue_board_db,
+    mark_arrived_db,
+    mark_no_show_db,
+    defer_appointment_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -71,7 +78,42 @@ class TicketRescheduleRequest(BaseModel):
     appointment_date: str = Field(..., description="YYYY-MM-DD")
     slot_time: str = Field(..., description="e.g. 11:30 AM")
 
+class DeferOrNoShowRequest(BaseModel):
+    reason: Optional[str] = None
+
 # Endpoints
+@router.get("/context")
+def get_clinic_context(
+    branch_id: Optional[str] = Query(None, description="Optional branch UUID, code, or slug"),
+    scope: Optional[str] = Query(None, description="'all' for all-branches mode when allowed"),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Returns tenant, active branch, channel connection, and KB policy context for Reception UI."""
+    result = get_clinic_context_db(db, x_tenant_id, branch_id=branch_id, scope=scope)
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    return result
+
+@router.get("/dashboard-summary")
+def get_reception_dashboard_summary(
+    branch_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Real PostgreSQL summary for Reception Dashboard: badges, doctors on duty, KPIs, and alerts."""
+    return get_reception_dashboard_summary_db(db, x_tenant_id, branch_id=branch_id)
+
+@router.get("/queue/board")
+def get_live_queue_board(
+    branch_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Multi-doctor Live Patient Queue Board endpoint."""
+    return get_live_queue_board_db(db, x_tenant_id, branch_id=branch_id, doctor_id=doctor_id)
+
 @router.get("/doctors")
 def list_doctors(
     x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
@@ -100,39 +142,79 @@ def list_doctors(
 
 @router.get("/appointments")
 def list_appointments(
+    date_scope: Optional[str] = Query(None, description="'today', 'all', or YYYY-MM-DD"),
+    branch_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
     x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
     db: Session = Depends(get_tenant_db)
 ):
-    """Reception Dashboard: Lists appointments for today with patient details."""
-    tenant_uuid = uuid.UUID(x_tenant_id)
-    apts = db.query(ClinicAppointment).filter(
-        ClinicAppointment.tenant_id == tenant_uuid
-    ).order_by(ClinicAppointment.created_at.desc()).all()
+    """Reception Dashboard: Lists appointments with customer_phone, visit_type, and optional date/branch filters."""
+    return list_appointments_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        date_scope=date_scope,
+        branch_id=branch_id,
+        doctor_id=doctor_id,
+        status_filter=status_filter,
+    )
 
-    from app.models.contact import PlatformContact
-    contacts_map = {
-        str(c.id): c.full_name or c.push_name or c.customer_phone
-        for c in db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
-    }
+@router.post("/appointments/{appointment_id}/mark-arrived")
+async def mark_appointment_arrived(
+    appointment_id: str,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Reception Queue Board: Marks a CALLED patient arrived in cabin or checks in a BOOKED patient."""
+    result = mark_arrived_db(db, x_tenant_id, appointment_id)
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result
+    )
+    return result
 
-    return [
-        {
-            "id": str(a.id),
-            "appointment_number": a.appointment_number,
-            "queue_token": a.queue_token,
-            "patient_name": contacts_map.get(str(a.contact_id), "Patient"),
-            "doctor_id": str(a.doctor_id),
-            "appointment_date": a.appointment_date.strftime("%Y-%m-%d"),
-            "slot_time": a.slot_time.strftime("%I:%M %p"),
-            "status": a.status,
-            "symptoms": a.symptoms,
-            "consultation_started_at": a.consultation_started_at.isoformat() if a.consultation_started_at else None,
-            "consultation_ended_at": a.consultation_ended_at.isoformat() if a.consultation_ended_at else None,
-            "consultation_duration_seconds": a.consultation_duration_seconds,
-            "follow_up_task": a.follow_up_task
-        }
-        for a in apts
-    ]
+@router.post("/appointments/{appointment_id}/mark-no-show")
+async def mark_appointment_no_show(
+    appointment_id: str,
+    payload: Optional[DeferOrNoShowRequest] = None,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Reception Desk: Marks unarrived patient as NO_SHOW with audit trail."""
+    result = mark_no_show_db(db, x_tenant_id, appointment_id, reason=payload.reason if payload else None)
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=result.get("message"))
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result
+    )
+    return result
+
+@router.post("/appointments/{appointment_id}/defer")
+async def defer_appointment(
+    appointment_id: str,
+    payload: Optional[DeferOrNoShowRequest] = None,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db)
+):
+    """Reception Desk: Defers a late/waiting appointment and records audit trail."""
+    result = defer_appointment_db(db, x_tenant_id, appointment_id, reason=payload.reason if payload else None)
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=result.get("message"))
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result
+    )
+    return result
 
 @router.post("/appointments/{appointment_id}/check-in")
 async def check_in_appointment(

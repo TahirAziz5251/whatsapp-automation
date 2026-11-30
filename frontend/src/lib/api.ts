@@ -40,18 +40,123 @@ export async function fetchFromApi<T = any>(
 }
 
 // Clinic Endpoints
+export interface BranchInfo {
+  id: string | null;
+  code: string;
+  slug: string;
+  name: string;
+  color_token: string;
+  color_hex: string;
+  address?: string | null;
+  phone?: string | null;
+  timezone: string;
+  hours_label: string;
+  is_open: boolean;
+  is_default: boolean;
+  status: string;
+  token_prefix: string;
+  waiting_count: number;
+  connection?: {
+    id: string;
+    channel_type: string;
+    phone_number_id: string;
+    display_phone_number: string;
+    masked_phone: string;
+    status: string;
+  } | null;
+}
+
+export interface ClinicContextResponse {
+  tenant: {
+    id: string;
+    slug: string;
+    name: string;
+    business_template_id: string;
+    timezone: string;
+    currency: string;
+    status: string;
+  };
+  staff_user: {
+    full_name: string;
+    role: string;
+  };
+  mode: "single" | "branch" | "all";
+  active_branch: BranchInfo;
+  allowed_branches: BranchInfo[];
+  features: {
+    multi_branch_ui: boolean;
+    cross_branch_transfer: boolean;
+  };
+  kb_policy: {
+    arrival_minutes: number;
+    cancellation_window_hours: number;
+    emergency_number: string;
+    address: string;
+    timings: string;
+    active_documents_count: number;
+    documents: Array<{ id: number; title: string; doc_type: string; version: string }>;
+  };
+  server_time_local: string;
+}
+
 export const clinicApi = {
+  getContext: (tenantId: string = DEFAULT_TENANT_ID, branchId?: string | null, scope?: string | null) => {
+    const q = new URLSearchParams();
+    if (branchId) q.set("branch_id", branchId);
+    if (scope) q.set("scope", scope);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<ClinicContextResponse>(`/clinic/context${qs}`, { method: "GET" }, tenantId);
+  },
+
+  getDashboardSummary: (tenantId: string = DEFAULT_TENANT_ID, branchId?: string | null) => {
+    const qs = branchId ? `?branch_id=${encodeURIComponent(branchId)}` : "";
+    return fetchFromApi<any>(`/clinic/dashboard-summary${qs}`, { method: "GET" }, tenantId);
+  },
+
+  getQueueBoard: (tenantId: string = DEFAULT_TENANT_ID, params?: { branch_id?: string | null; doctor_id?: string | null }) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.doctor_id) q.set("doctor_id", params.doctor_id);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/queue/board${qs}`, { method: "GET" }, tenantId);
+  },
+
   getDoctors: (tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi<any[]>("/clinic/doctors", { method: "GET" }, tenantId),
 
-  getAppointments: (tenantId: string = DEFAULT_TENANT_ID) =>
-    fetchFromApi<any[]>("/clinic/appointments", { method: "GET" }, tenantId),
+  getAppointments: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { date_scope?: string; branch_id?: string | null; doctor_id?: string | null; status?: string | null }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.date_scope) q.set("date_scope", params.date_scope);
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.doctor_id) q.set("doctor_id", params.doctor_id);
+    if (params?.status) q.set("status", params.status);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any[]>(`/clinic/appointments${qs}`, { method: "GET" }, tenantId);
+  },
 
   getLiveQueue: (tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi<any>("/clinic/queue/live", { method: "GET" }, tenantId),
 
   checkIn: (appointmentId: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi(`/clinic/appointments/${appointmentId}/check-in`, { method: "POST" }, tenantId),
+
+  markArrived: (appointmentId: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi(`/clinic/appointments/${appointmentId}/mark-arrived`, { method: "POST" }, tenantId),
+
+  markNoShow: (appointmentId: string, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi(`/clinic/appointments/${appointmentId}/mark-no-show`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason || null }),
+    }, tenantId),
+
+  deferAppointment: (appointmentId: string, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi(`/clinic/appointments/${appointmentId}/defer`, {
+      method: "POST",
+      body: JSON.stringify({ reason: reason || null }),
+    }, tenantId),
 
   walkIn: (data: { patient_name: string; patient_phone: string; doctor_id: string; symptoms?: string }, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/walk-in", { method: "POST", body: JSON.stringify(data) }, tenantId),

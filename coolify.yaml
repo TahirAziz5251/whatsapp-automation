@@ -1,0 +1,81 @@
+# ==============================================================================
+# BIZFLOW AI — COOLIFY PRODUCTION APPLICATION & STACK MANIFEST
+# Auto-provisioning, Traefik HTTPS, Database persistence & Zero-Downtime Deploys
+# ==============================================================================
+
+version: "1.0"
+stack:
+  name: bizflow-saas-platform
+  description: "Multi-Tenant WhatsApp AI Business Automation & Operational CRM SaaS"
+
+services:
+  - name: bizflow-postgres
+    type: database
+    image: pgvector/pgvector:pg16
+    ports:
+      - "5432:5432"
+    volumes:
+      - "postgres_data:/var/lib/postgresql/data"
+    healthcheck:
+      path: ""
+      command: "pg_isready -U postgres -d platform_db"
+      interval: 10
+      timeout: 5
+      retries: 5
+
+  - name: bizflow-redis
+    type: cache
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - "redis_data:/data"
+    command: "redis-server --appendonly yes"
+
+  - name: bizflow-backend
+    type: service
+    dockerfile: backend/Dockerfile
+    domain: "api.${DOMAIN}"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      path: "/api/v1/health"
+      port: 8000
+      interval: 15
+      timeout: 5
+      retries: 3
+
+  - name: bizflow-frontend
+    type: service
+    dockerfile: frontend/Dockerfile
+    domain: "app.${DOMAIN}"
+    ports:
+      - "3000:3000"
+    healthcheck:
+      path: "/"
+      port: 3000
+      interval: 20
+      timeout: 5
+      retries: 3
+
+  - name: bizflow-evolution-gateway
+    type: service
+    image: evoapicloud/evolution-go:latest
+    domain: "wa.${DOMAIN}"
+    ports:
+      - "4000:4000"
+    volumes:
+      - "evolution_data:/app/dbdata"
+      - "evolution_logs:/app/logs"
+    healthcheck:
+      path: "/server/ok"
+      port: 4000
+      interval: 30
+      timeout: 6
+      retries: 5
+
+volumes:
+  postgres_data:
+  redis_data:
+  evolution_data:
+  evolution_logs:

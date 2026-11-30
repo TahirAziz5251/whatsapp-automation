@@ -6,9 +6,9 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
-from app.models.clinic import ClinicDoctor, ClinicDoctorSchedule, ClinicAppointment, ClinicLiveQueue
+from app.models.clinic import ClinicBranch, ClinicDoctor, ClinicDoctorSchedule, ClinicAppointment, ClinicLiveQueue
 from app.models.contact import PlatformContact
-from app.models.tenant import PlatformTenant
+from app.models.tenant import PlatformTenant, ChannelConnection
 
 
 def _normalize_phone_digits(phone: Optional[str]) -> str:
@@ -597,6 +597,7 @@ def book_appointment_db(
     # 7. Create Appointment Record
     appointment = ClinicAppointment(
         tenant_id=tenant_uuid,
+        branch_id=getattr(doctor, "branch_id", None),
         appointment_number=apt_num,
         contact_id=contact.id,
         doctor_id=doctor.id,
@@ -621,6 +622,7 @@ def book_appointment_db(
         if not queue:
             queue = ClinicLiveQueue(
                 tenant_id=tenant_uuid,
+                branch_id=getattr(doctor, "branch_id", None),
                 doctor_id=doctor.id,
                 queue_date=apt_date,
                 current_serving_token=queue_token,
@@ -1643,8 +1645,9 @@ def walk_in_entry_db(
         return {"status": "ERROR", "message": "No active doctor found."}
 
     # 3. Create Appointment marked as CHECKED_IN (Atomic with Advisory Lock)
-    apt_num = f"APT-W-{datetime.now().strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
-    today = date.today()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    apt_num = f"APT-W-{now_local.strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
+    today = now_local.date()
 
     lock_key = int(doctor.id.int % (2**31 - 1))
     db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
@@ -1660,11 +1663,12 @@ def walk_in_entry_db(
 
     apt = ClinicAppointment(
         tenant_id=tenant_uuid,
+        branch_id=getattr(doctor, "branch_id", None),
         appointment_number=apt_num,
         contact_id=contact.id,
         doctor_id=doctor.id,
         appointment_date=today,
-        slot_time=datetime.now().time(),
+        slot_time=now_local.time(),
         symptoms=symptoms or "Walk-in Urgent Consultation",
         status="CHECKED_IN",
         queue_token=queue_token
@@ -1682,6 +1686,7 @@ def walk_in_entry_db(
     if not queue:
         queue = ClinicLiveQueue(
             tenant_id=tenant_uuid,
+            branch_id=getattr(doctor, "branch_id", None),
             doctor_id=doctor.id,
             queue_date=today,
             current_serving_token=queue_token,
@@ -1732,7 +1737,8 @@ def call_next_patient_db(
     if not doctor:
         return {"status": "ERROR", "message": "Doctor not found"}
 
-    today = date.today()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
 
     # 1. Idempotency Check: Is a patient already in CALLED status?
     existing_called = db.query(ClinicAppointment, PlatformContact).join(
@@ -2074,7 +2080,8 @@ def toggle_doctor_break_db(
     doctor.updated_at = datetime.now(timezone.utc)
 
     # Update Live Queue status if on break
-    today = date.today()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
     queue = db.query(ClinicLiveQueue).filter(
         ClinicLiveQueue.tenant_id == tenant_uuid,
         ClinicLiveQueue.doctor_id == doctor.id,
@@ -2125,7 +2132,8 @@ def delay_broadcast_db(
     if not doctor:
         return {"status": "ERROR", "message": "Doctor not found"}
 
-    today = date.today()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
 
     # Find all patients booked or checked in today for this doctor
     active_apts = db.query(ClinicAppointment, PlatformContact).join(
@@ -2528,4 +2536,875 @@ def get_owner_analytics_db(
         },
         "saas_subscription": subscription,
         "saas_usage": usage
+    }
+
+
+def _mask_phone_display(phone: Optional[str]) -> str:
+    """Formats phone for UI context bar without exposing full raw number when unnecessary."""
+    digits = _normalize_phone_digits(phone)
+    if not digits:
+        return ""
+    if len(digits) >= 11 and digits.startswith("92"):
+        return f"+92 {digits[2:5]} *** {digits[-4:]}"
+    if len(digits) >= 10:
+        return f"+{digits[:2]} {digits[2:5]} *** {digits[-4:]}"
+    return f"+{digits}"
+
+
+def _serialize_branch(b: ClinicBranch, conn: Optional[ChannelConnection] = None, waiting_count: int = 0) -> Dict[str, Any]:
+    return {
+        "id": str(b.id),
+        "code": b.code,
+        "slug": b.slug,
+        "name": b.name,
+        "color_token": b.color_token,
+        "color_hex": b.color_hex,
+        "address": b.address,
+        "phone": b.phone,
+        "timezone": b.timezone,
+        "hours_label": b.hours_label,
+        "is_open": bool(b.is_open),
+        "is_default": bool(b.is_default),
+        "status": b.status,
+        "token_prefix": b.token_prefix or "",
+        "waiting_count": waiting_count,
+        "connection": {
+            "id": str(conn.id),
+            "channel_type": conn.channel_type,
+            "phone_number_id": conn.phone_number_id,
+            "display_phone_number": conn.display_phone_number,
+            "masked_phone": _mask_phone_display(conn.display_phone_number),
+            "status": conn.status,
+        } if conn else None,
+    }
+
+
+def _resolve_active_branch(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    tenant: Optional[PlatformTenant],
+    branch_id: Optional[str] = None,
+) -> tuple[List[ClinicBranch], Optional[ClinicBranch]]:
+    branches = (
+        db.query(ClinicBranch)
+        .filter(ClinicBranch.tenant_id == tenant_uuid)
+        .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+        .all()
+    )
+    if not branches:
+        return [], None
+    active = branches[0]
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            b_uuid = uuid.UUID(str(branch_id))
+            matched = next((b for b in branches if b.id == b_uuid), None)
+            if matched:
+                active = matched
+        except ValueError:
+            matched = next(
+                (b for b in branches if b.slug == branch_id or b.code.lower() == str(branch_id).lower()),
+                None,
+            )
+            if matched:
+                active = matched
+    return branches, active
+
+
+def get_clinic_context_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    scope: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns real tenant, branch, WhatsApp connection, and KB policy context for the Reception Shell."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        return {"status": "NOT_FOUND", "message": "Tenant not found"}
+
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+
+    branches, active_branch = _resolve_active_branch(db, tenant_uuid, tenant, branch_id)
+    conns = db.query(ChannelConnection).filter(ChannelConnection.tenant_id == tenant_uuid).all()
+    conn_by_branch = {str(c.branch_id): c for c in conns if c.branch_id}
+    fallback_conn = next((c for c in conns if c.status == "CONNECTED"), conns[0] if conns else None)
+
+    waiting_rows = (
+        db.query(ClinicAppointment)
+        .filter(
+            ClinicAppointment.tenant_id == tenant_uuid,
+            ClinicAppointment.appointment_date == today,
+            ClinicAppointment.status.in_(["CHECKED_IN", "CALLED"]),
+        )
+        .all()
+    )
+
+    branch_dtos: List[Dict[str, Any]] = []
+    for b in branches:
+        b_wait = sum(1 for a in waiting_rows if str(a.branch_id or b.id) == str(b.id))
+        b_conn = conn_by_branch.get(str(b.id)) or (fallback_conn if b.is_default else None)
+        branch_dtos.append(_serialize_branch(b, b_conn, b_wait))
+
+    s = tenant.settings or {}
+    if not branch_dtos:
+        # Safe fallback for isolated test tenants created without clinic_branches rows
+        virtual_branch = {
+            "id": None,
+            "code": (tenant.slug or "MAIN")[:6].upper(),
+            "slug": "main",
+            "name": "Main Branch",
+            "color_token": "--gt-branch-1",
+            "color_hex": "#34D399",
+            "address": s.get("address") or "",
+            "phone": s.get("phone") or "",
+            "timezone": tenant.timezone or "Asia/Karachi",
+            "hours_label": s.get("timings") or "09:00 AM - 08:00 PM",
+            "is_open": True,
+            "is_default": True,
+            "status": "ACTIVE",
+            "token_prefix": "",
+            "waiting_count": len(waiting_rows),
+            "connection": {
+                "id": str(fallback_conn.id),
+                "channel_type": fallback_conn.channel_type,
+                "phone_number_id": fallback_conn.phone_number_id,
+                "display_phone_number": fallback_conn.display_phone_number,
+                "masked_phone": _mask_phone_display(fallback_conn.display_phone_number),
+                "status": fallback_conn.status,
+            } if fallback_conn else None,
+        }
+        branch_dtos = [virtual_branch]
+        active_dto = virtual_branch
+    else:
+        active_dto = next(
+            (x for x in branch_dtos if active_branch and x["id"] == str(active_branch.id)),
+            branch_dtos[0],
+        )
+
+    multi_branch = len(branches) > 1
+    mode = "all" if (multi_branch and str(scope or "").lower() == "all") else ("branch" if multi_branch else "single")
+
+    # Query real Knowledge Base documents linked to this tenant/vertical
+    kb_docs = []
+    try:
+        kb_rows = db.execute(
+            text(
+                "SELECT id, title, doc_type, version, updated_at "
+                "FROM knowledge_documents "
+                "WHERE status = 'ACTIVE' AND business_code IN (:slug, :tpl_id, 'HOSP_HEALTH') "
+                "ORDER BY id ASC"
+            ),
+            {"slug": tenant.slug, "tpl_id": tenant.business_template_id},
+        ).fetchall()
+        kb_docs = [
+            {
+                "id": int(r[0]),
+                "title": r[1],
+                "doc_type": r[2],
+                "version": r[3],
+            }
+            for r in kb_rows
+        ]
+    except Exception:
+        kb_docs = []
+
+    # Query real staff user label from TenantMembership + PlatformUser (no fake static names)
+    staff_user = {"full_name": "Front Desk", "role": "RECEPTIONIST"}
+    try:
+        from app.models.user import TenantMembership, PlatformUser
+        member_row = (
+            db.query(TenantMembership, PlatformUser)
+            .join(PlatformUser, TenantMembership.user_id == PlatformUser.id)
+            .filter(
+                TenantMembership.tenant_id == tenant_uuid,
+                TenantMembership.is_active == True,
+                PlatformUser.is_active == True,
+            )
+            .order_by(TenantMembership.created_at.asc())
+            .first()
+        )
+        if member_row:
+            mem, usr = member_row
+            staff_user = {"full_name": usr.full_name, "role": mem.role}
+    except Exception:
+        pass
+
+    return {
+        "tenant": {
+            "id": str(tenant.id),
+            "slug": tenant.slug,
+            "name": tenant.name,
+            "business_template_id": tenant.business_template_id,
+            "timezone": tenant.timezone,
+            "currency": tenant.currency,
+            "status": tenant.status,
+        },
+        "staff_user": staff_user,
+        "mode": mode,
+        "active_branch": active_dto,
+        "allowed_branches": branch_dtos,
+        "features": {
+            "multi_branch_ui": multi_branch,
+            "cross_branch_transfer": multi_branch,
+        },
+        "kb_policy": {
+            "arrival_minutes": int(s.get("arrival_minutes") or 15),
+            "cancellation_window_hours": int(s.get("cancellation_window_hours") or 2),
+            "emergency_number": s.get("emergency_number") or "1122",
+            "address": active_dto.get("address") or s.get("address") or "",
+            "timings": active_dto.get("hours_label") or s.get("timings") or "",
+            "active_documents_count": len(kb_docs),
+            "documents": kb_docs,
+        },
+        "server_time_local": now_local.isoformat(),
+    }
+
+
+def list_appointments_db(
+    db: Session,
+    tenant_id: str,
+    date_scope: Optional[str] = None,
+    branch_id: Optional[str] = None,
+    doctor_id: Optional[str] = None,
+    status_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Lists appointments with real patient phone, doctor info, visit_type, and queue wait duration."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    now_utc = datetime.now(timezone.utc)
+
+    q = db.query(ClinicAppointment).filter(ClinicAppointment.tenant_id == tenant_uuid)
+
+    if date_scope:
+        scope_clean = str(date_scope).strip().lower()
+        if scope_clean == "today":
+            q = q.filter(ClinicAppointment.appointment_date == now_local.date())
+        elif scope_clean != "all":
+            try:
+                target_d = datetime.strptime(scope_clean[:10], "%Y-%m-%d").date()
+                q = q.filter(ClinicAppointment.appointment_date == target_d)
+            except ValueError:
+                pass
+
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            b_uuid = uuid.UUID(str(branch_id))
+            q = q.filter((ClinicAppointment.branch_id == b_uuid) | (ClinicAppointment.branch_id.is_(None)))
+        except ValueError:
+            pass
+
+    if doctor_id and doctor_id not in ("all", "ALL"):
+        try:
+            q = q.filter(ClinicAppointment.doctor_id == uuid.UUID(str(doctor_id)))
+        except ValueError:
+            pass
+
+    if status_filter and status_filter not in ("all", "ALL"):
+        q = q.filter(ClinicAppointment.status == str(status_filter).strip().upper())
+
+    apts = q.order_by(ClinicAppointment.slot_time.asc(), ClinicAppointment.created_at.desc()).all()
+
+    contacts_by_id = {
+        str(c.id): c
+        for c in db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
+    }
+    doctors_by_id = {
+        str(d.id): d
+        for d in db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid).all()
+    }
+
+    rows: List[Dict[str, Any]] = []
+    for a in apts:
+        c = contacts_by_id.get(str(a.contact_id))
+        doc = doctors_by_id.get(str(a.doctor_id))
+        is_walkin = str(a.appointment_number or "").startswith("APT-W-") or str(a.queue_token or "").startswith("W-")
+        waited_min = 0
+        if a.status in ("CHECKED_IN", "CALLED"):
+            ref_ts = a.updated_at or a.created_at
+            if ref_ts:
+                ref_utc = ref_ts if ref_ts.tzinfo else ref_ts.replace(tzinfo=timezone.utc)
+                waited_min = max(0, int((now_utc - ref_utc.astimezone(timezone.utc)).total_seconds() // 60))
+
+        late_min = 0
+        if a.status in ("BOOKED", "CONFIRMED") and a.appointment_date == now_local.date():
+            slot_dt = datetime.combine(a.appointment_date, a.slot_time, tzinfo=now_local.tzinfo)
+            diff_min = int((now_local - slot_dt).total_seconds() // 60)
+            if diff_min > 0:
+                late_min = diff_min
+
+        raw_phone = c.customer_phone if c else ""
+        rows.append(
+            {
+                "id": str(a.id),
+                "branch_id": str(a.branch_id) if a.branch_id else None,
+                "appointment_number": a.appointment_number,
+                "queue_token": a.queue_token,
+                "patient_name": (c.full_name or c.push_name or c.customer_phone) if c else "Patient",
+                "customer_phone": raw_phone,
+                "masked_phone": _mask_phone_display(raw_phone),
+                "doctor_id": str(a.doctor_id),
+                "doctor_name": doc.name if doc else "",
+                "specialty": doc.specialty if doc else "",
+                "room_number": doc.room_number if doc else "",
+                "appointment_date": a.appointment_date.strftime("%Y-%m-%d"),
+                "slot_time": a.slot_time.strftime("%I:%M %p"),
+                "status": a.status,
+                "visit_type": "WALK_IN" if is_walkin else "BOOKED",
+                "symptoms": a.symptoms,
+                "waited_minutes": waited_min,
+                "late_minutes": late_min,
+                "consultation_started_at": a.consultation_started_at.isoformat() if a.consultation_started_at else None,
+                "consultation_ended_at": a.consultation_ended_at.isoformat() if a.consultation_ended_at else None,
+                "consultation_duration_seconds": a.consultation_duration_seconds,
+                "follow_up_task": a.follow_up_task,
+            }
+        )
+    return rows
+
+
+def get_reception_dashboard_summary_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes real DB-only KPIs, Doctors on Duty, Sidebar badges, and Needs Attention feed."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+    today_weekday = today.strftime("%A").lower()
+    now_utc = datetime.now(timezone.utc)
+
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    arrival_grace = int((tenant.settings or {}).get("arrival_minutes") or 15) if tenant else 15
+
+    branch_uuid = None
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            branch_uuid = uuid.UUID(str(branch_id))
+        except ValueError:
+            branch_uuid = None
+
+    doc_q = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.is_active == True)
+    if branch_uuid:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id.is_(None)))
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+
+    scheds = db.query(ClinicDoctorSchedule).filter(
+        ClinicDoctorSchedule.tenant_id == tenant_uuid,
+        ClinicDoctorSchedule.is_active == True,
+    ).all()
+
+    apt_q = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.appointment_date == today,
+    )
+    if branch_uuid:
+        apt_q = apt_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+    today_apts = apt_q.all()
+
+    contacts_by_id = {
+        str(c.id): c
+        for c in db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
+    }
+
+    # Sidebar Live Badge Counts (100% real DB)
+    from app.models.communication import TenantConversation, TenantMessage, TenantOutboxMessage
+    paused_convs = (
+        db.query(TenantConversation, PlatformContact)
+        .join(
+            PlatformContact,
+            (TenantConversation.tenant_id == PlatformContact.tenant_id)
+            & (TenantConversation.contact_id == PlatformContact.id),
+        )
+        .filter(
+            TenantConversation.tenant_id == tenant_uuid,
+            TenantConversation.ai_paused == True,
+        )
+        .order_by(TenantConversation.last_message_at.desc())
+        .all()
+    )
+
+    follow_up_count = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.follow_up_task.isnot(None),
+        ClinicAppointment.follow_up_task != "",
+    ).count()
+
+    # KPI Calculations
+    active_today = [a for a in today_apts if a.status != "CANCELLED"]
+    total_today = len(active_today)
+    walkin_count = sum(1 for a in active_today if str(a.appointment_number or "").startswith("APT-W-") or str(a.queue_token or "").startswith("W-"))
+    booked_origin_count = total_today - walkin_count
+
+    arrived_statuses = {"CHECKED_IN", "CALLED", "IN_CONSULTATION", "COMPLETED"}
+    checked_in_total = sum(1 for a in active_today if a.status in arrived_statuses)
+    pending_arrival = sum(1 for a in active_today if a.status in ("BOOKED", "CONFIRMED"))
+    checked_in_pct = int(round((checked_in_total / total_today) * 100)) if total_today > 0 else 0
+
+    waiting_apts = [a for a in active_today if a.status in ("CHECKED_IN", "CALLED")]
+    wait_durations: List[int] = []
+    for a in waiting_apts:
+        ref_ts = a.updated_at or a.created_at
+        if ref_ts:
+            ref_utc = ref_ts if ref_ts.tzinfo else ref_ts.replace(tzinfo=timezone.utc)
+            wait_durations.append(max(0, int((now_utc - ref_utc.astimezone(timezone.utc)).total_seconds() // 60)))
+    longest_wait_min = max(wait_durations) if wait_durations else 0
+
+    in_consult_apts = [a for a in active_today if a.status == "IN_CONSULTATION"]
+    completed_apts = [a for a in active_today if a.status == "COMPLETED"]
+    no_show_apts = [a for a in active_today if a.status == "NO_SHOW"]
+
+    # Doctors on Duty Strip
+    doctors_on_duty: List[Dict[str, Any]] = []
+    for d in doctors:
+        d_scheds = [s for s in scheds if s.doctor_id == d.id and (s.day_of_week or "").strip().lower() == today_weekday]
+        d_apts = [a for a in active_today if a.doctor_id == d.id]
+        d_consult = next((a for a in d_apts if a.status == "IN_CONSULTATION"), None)
+        d_called = next((a for a in d_apts if a.status == "CALLED"), None)
+        d_wait_cnt = sum(1 for a in d_apts if a.status in ("CHECKED_IN", "CALLED"))
+
+        if getattr(d, "is_on_break", False):
+            duty_status = "BREAK"
+            duty_label = f"Break ({d.break_reason})" if d.break_reason else "On Break"
+        elif d_consult:
+            duty_status = "IN_CONSULTATION"
+            duty_label = "In consultation"
+        elif d_scheds or d_apts:
+            duty_status = "AVAILABLE"
+            duty_label = "Available"
+        else:
+            duty_status = "OFF_TODAY"
+            duty_label = "Off today"
+
+        sched_win = ""
+        if d_scheds:
+            s0 = d_scheds[0]
+            sched_win = f"{s0.start_time.strftime('%I:%M %p')} - {s0.end_time.strftime('%I:%M %p')}"
+
+        doctors_on_duty.append(
+            {
+                "id": str(d.id),
+                "name": d.name,
+                "specialty": d.specialty,
+                "room_number": d.room_number,
+                "fee_pkr": float(d.fee_pkr),
+                "is_on_break": bool(getattr(d, "is_on_break", False)),
+                "break_reason": getattr(d, "break_reason", None),
+                "duty_status": duty_status,
+                "duty_label": duty_label,
+                "active_token": (d_consult or d_called).queue_token if (d_consult or d_called) else None,
+                "waiting_count": d_wait_cnt,
+                "schedule_window": sched_win,
+            }
+        )
+
+    active_consult_doctors = {str(a.doctor_id) for a in in_consult_apts}
+    occupied_rooms = sorted({d["room_number"] for d in doctors_on_duty if d["duty_status"] == "IN_CONSULTATION" and d["room_number"]})
+
+    # Real Needs Attention Feed
+    needs_attention: List[Dict[str, Any]] = []
+
+    for conv, contact in paused_convs[:5]:
+        last_msg = (
+            db.query(TenantMessage)
+            .filter(TenantMessage.tenant_id == tenant_uuid, TenantMessage.conversation_id == conv.id)
+            .order_by(TenantMessage.created_at.desc())
+            .first()
+        )
+        p_name = contact.full_name or contact.push_name or contact.customer_phone
+        preview = (last_msg.content[:80] if last_msg and last_msg.content else "AI auto-replies paused — awaiting staff")
+        needs_attention.append(
+            {
+                "id": f"handoff-{conv.id}",
+                "type": "HANDOFF",
+                "severity": "info",
+                "title": "Patient asked for a human",
+                "subtitle": f"{p_name} • {preview}",
+                "conversation_id": str(conv.id),
+                "patient_phone": contact.customer_phone,
+                "action_label": "Resolve & Resume AI",
+            }
+        )
+
+    failed_outbox = (
+        db.query(TenantOutboxMessage)
+        .filter(
+            TenantOutboxMessage.tenant_id == tenant_uuid,
+            TenantOutboxMessage.status.in_(["FAILED", "DEAD_LETTER"]),
+        )
+        .order_by(TenantOutboxMessage.updated_at.desc())
+        .limit(3)
+        .all()
+    )
+    for job in failed_outbox:
+        needs_attention.append(
+            {
+                "id": f"outbox-{job.id}",
+                "type": "OUTBOX_FAILED",
+                "severity": "danger",
+                "title": "WhatsApp delivery failed",
+                "subtitle": f"+{job.recipient_phone} • {job.last_error or job.status}",
+                "outbox_id": str(job.id),
+                "patient_phone": job.recipient_phone,
+                "action_label": "Retry / Check",
+            }
+        )
+
+    for a in active_today:
+        if a.status in ("BOOKED", "CONFIRMED"):
+            slot_dt = datetime.combine(a.appointment_date, a.slot_time, tzinfo=now_local.tzinfo)
+            late_min = int((now_local - slot_dt).total_seconds() // 60)
+            if late_min >= arrival_grace:
+                c = contacts_by_id.get(str(a.contact_id))
+                p_name = (c.full_name or c.push_name or c.customer_phone) if c else "Patient"
+                needs_attention.append(
+                    {
+                        "id": f"late-{a.id}",
+                        "type": "LATE_ARRIVAL",
+                        "severity": "warn",
+                        "title": "Late arrival (past grace)",
+                        "subtitle": f"{p_name} ({a.queue_token}), {late_min} min past {a.slot_time.strftime('%I:%M %p')}",
+                        "appointment_id": str(a.id),
+                        "patient_phone": c.customer_phone if c else "",
+                        "action_label": "Mark No-Show",
+                    }
+                )
+
+    for d in doctors_on_duty:
+        if d["is_on_break"]:
+            needs_attention.append(
+                {
+                    "id": f"break-{d['id']}",
+                    "type": "DOCTOR_BREAK",
+                    "severity": "progress",
+                    "title": "Doctor on break",
+                    "subtitle": f"{d['name']} — {d['break_reason'] or 'Brief break'} ({d['waiting_count']} waiting)",
+                    "doctor_id": d["id"],
+                    "action_label": "Broadcast Delay",
+                }
+            )
+
+    return {
+        "date": today.strftime("%Y-%m-%d"),
+        "sidebar_badges": {
+            "live_queue": len(waiting_apts),
+            "appointments": pending_arrival,
+            "whatsapp_inbox": len(paused_convs),
+            "follow_ups": follow_up_count,
+        },
+        "doctors_on_duty": doctors_on_duty,
+        "kpis": {
+            "appointments_today": {
+                "total": total_today,
+                "booked_count": booked_origin_count,
+                "walkin_count": walkin_count,
+            },
+            "checked_in": {
+                "total": checked_in_total,
+                "pending_arrival": pending_arrival,
+                "pct": checked_in_pct,
+            },
+            "waiting_now": {
+                "total": len(waiting_apts),
+                "longest_wait_minutes": longest_wait_min,
+            },
+            "in_consultation": {
+                "total": len(in_consult_apts),
+                "doctors_count": len(active_consult_doctors),
+                "occupied_rooms": occupied_rooms,
+            },
+            "no_shows": {
+                "total": len(no_show_apts),
+            },
+            "completed_today": {
+                "total": len(completed_apts),
+            },
+        },
+        "needs_attention": needs_attention,
+    }
+
+
+def get_live_queue_board_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    doctor_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Multi-doctor Live Patient Queue Board backed exclusively by PostgreSQL records."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+    today_weekday = today.strftime("%A").lower()
+    now_utc = datetime.now(timezone.utc)
+
+    branch_uuid = None
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            branch_uuid = uuid.UUID(str(branch_id))
+        except ValueError:
+            branch_uuid = None
+
+    doc_q = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.is_active == True)
+    if branch_uuid:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id.is_(None)))
+    if doctor_id and doctor_id not in ("all", "ALL"):
+        try:
+            doc_q = doc_q.filter(ClinicDoctor.id == uuid.UUID(str(doctor_id)))
+        except ValueError:
+            pass
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+
+    scheds = db.query(ClinicDoctorSchedule).filter(
+        ClinicDoctorSchedule.tenant_id == tenant_uuid,
+        ClinicDoctorSchedule.is_active == True,
+    ).all()
+    queues = db.query(ClinicLiveQueue).filter(
+        ClinicLiveQueue.tenant_id == tenant_uuid,
+        ClinicLiveQueue.queue_date == today,
+    ).all()
+    queue_by_doc = {str(q.doctor_id): q for q in queues}
+
+    apt_q = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.appointment_date == today,
+    )
+    if branch_uuid:
+        apt_q = apt_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+    apts = apt_q.order_by(ClinicAppointment.slot_time.asc(), ClinicAppointment.created_at.asc()).all()
+
+    contacts_by_id = {
+        str(c.id): c
+        for c in db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
+    }
+
+    def _board_item(a: ClinicAppointment) -> Dict[str, Any]:
+        c = contacts_by_id.get(str(a.contact_id))
+        is_walkin = str(a.appointment_number or "").startswith("APT-W-") or str(a.queue_token or "").startswith("W-")
+        ref_ts = a.consultation_started_at if a.status == "IN_CONSULTATION" else (a.updated_at or a.created_at)
+        minutes_val = 0
+        if ref_ts:
+            ref_utc = ref_ts if ref_ts.tzinfo else ref_ts.replace(tzinfo=timezone.utc)
+            minutes_val = max(0, int((now_utc - ref_utc.astimezone(timezone.utc)).total_seconds() // 60))
+        slot_dt = datetime.combine(a.appointment_date, a.slot_time, tzinfo=now_local.tzinfo)
+        late_min = max(0, int((now_local - slot_dt).total_seconds() // 60)) if a.status in ("BOOKED", "CONFIRMED") else 0
+        return {
+            "id": str(a.id),
+            "appointment_number": a.appointment_number,
+            "queue_token": a.queue_token,
+            "patient_name": (c.full_name or c.push_name or c.customer_phone) if c else "Patient",
+            "customer_phone": c.customer_phone if c else "",
+            "masked_phone": _mask_phone_display(c.customer_phone if c else ""),
+            "slot_time": a.slot_time.strftime("%I:%M %p"),
+            "status": a.status,
+            "visit_type": "WALK_IN" if is_walkin else "BOOKED",
+            "symptoms": a.symptoms or "",
+            "elapsed_or_waited_minutes": minutes_val,
+            "late_minutes": late_min,
+        }
+
+    doctor_columns: List[Dict[str, Any]] = []
+    all_wait_mins: List[int] = []
+    all_durations: List[int] = []
+    total_in_consult = 0
+    total_waiting = 0
+    total_called = 0
+    total_completed = 0
+
+    for d in doctors:
+        d_apts = [a for a in apts if a.doctor_id == d.id and a.status != "CANCELLED"]
+        d_scheds = [s for s in scheds if s.doctor_id == d.id and (s.day_of_week or "").strip().lower() == today_weekday]
+        q_row = queue_by_doc.get(str(d.id))
+
+        now_serving_raw = next((a for a in d_apts if a.status == "IN_CONSULTATION"), None)
+        called_raw = next((a for a in d_apts if a.status == "CALLED"), None)
+        waiting_raw = [a for a in d_apts if a.status == "CHECKED_IN"]
+        pending_raw = [a for a in d_apts if a.status in ("BOOKED", "CONFIRMED")]
+        completed_raw = [a for a in d_apts if a.status == "COMPLETED"]
+
+        now_serving = _board_item(now_serving_raw) if now_serving_raw else None
+        called_patient = _board_item(called_raw) if called_raw else None
+        waiting_queue = [_board_item(a) for a in waiting_raw]
+        pending_arrivals = [_board_item(a) for a in pending_raw]
+
+        total_in_consult += 1 if now_serving else 0
+        total_called += 1 if called_patient else 0
+        total_waiting += len(waiting_queue)
+        total_completed += len(completed_raw)
+        all_wait_mins.extend([w["elapsed_or_waited_minutes"] for w in waiting_queue])
+        all_durations.extend([a.consultation_duration_seconds for a in completed_raw if a.consultation_duration_seconds])
+
+        sched_win = ""
+        if d_scheds:
+            sched_win = f"{d_scheds[0].start_time.strftime('%I:%M %p')} - {d_scheds[0].end_time.strftime('%I:%M %p')}"
+
+        cabin_state = "BREAK" if getattr(d, "is_on_break", False) else ("IN_CABIN" if now_serving else ("CALLED" if called_patient else ("AVAILABLE" if (d_scheds or d_apts) else "OFF_TODAY")))
+        doctor_columns.append(
+            {
+                "doctor": {
+                    "id": str(d.id),
+                    "name": d.name,
+                    "specialty": d.specialty,
+                    "room_number": d.room_number,
+                    "is_on_break": bool(getattr(d, "is_on_break", False)),
+                    "break_reason": getattr(d, "break_reason", None),
+                    "on_duty_today": bool(d_scheds or d_apts),
+                    "schedule_window": sched_win,
+                    "cabin_state": cabin_state,
+                    "estimated_wait_per_patient": q_row.estimated_wait_minutes_per_patient if q_row else 15,
+                },
+                "now_serving": now_serving,
+                "called_patient": called_patient,
+                "waiting_queue": waiting_queue,
+                "pending_arrivals": pending_arrivals,
+                "completed_count": len(completed_raw),
+                "next_slot": pending_arrivals[0]["slot_time"] if pending_arrivals else None,
+            }
+        )
+
+    avg_service_minutes = int(round((sum(all_durations) / len(all_durations)) / 60)) if all_durations else None
+
+    return {
+        "date": today.strftime("%Y-%m-%d"),
+        "summary": {
+            "in_consultation": total_in_consult,
+            "waiting_lounge": total_waiting,
+            "called_walking": total_called,
+            "completed_today": total_completed,
+            "avg_service_minutes": avg_service_minutes,
+            "longest_wait_minutes": max(all_wait_mins) if all_wait_mins else 0,
+            "active_doctors_count": sum(1 for col in doctor_columns if col["doctor"]["on_duty_today"]),
+        },
+        "doctors": doctor_columns,
+    }
+
+
+def mark_arrived_db(
+    db: Session,
+    tenant_id: str,
+    appointment_id: str,
+) -> Dict[str, Any]:
+    """Transitions CALLED -> IN_CONSULTATION (cabin arrival) or BOOKED/CONFIRMED -> CHECKED_IN."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    apt_uuid = uuid.UUID(str(appointment_id))
+
+    apt = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.id == apt_uuid,
+    ).first()
+    if not apt:
+        return {"status": "NOT_FOUND", "message": "Appointment not found"}
+
+    if apt.status == "CALLED":
+        return start_consultation_db(db, tenant_id, appointment_id)
+    if apt.status in ("BOOKED", "CONFIRMED"):
+        return check_in_patient_db(db, tenant_id, appointment_id)
+    return {
+        "status": apt.status,
+        "appointment_id": str(apt.id),
+        "queue_token": apt.queue_token,
+        "message": f"Appointment is already in status '{apt.status}'.",
+    }
+
+
+def mark_no_show_db(
+    db: Session,
+    tenant_id: str,
+    appointment_id: str,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Marks an unarrived/called patient as NO_SHOW with audit trail."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    apt_uuid = uuid.UUID(str(appointment_id))
+
+    apt = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.id == apt_uuid,
+    ).first()
+    if not apt:
+        return {"status": "NOT_FOUND", "message": "Appointment not found"}
+    if apt.status in ("COMPLETED", "CANCELLED", "IN_CONSULTATION"):
+        return {"status": "ERROR", "message": f"Cannot mark '{apt.status}' appointment as NO_SHOW."}
+
+    prev = apt.status
+    apt.status = "NO_SHOW"
+    if reason:
+        apt.cancellation_reason = reason
+    apt.updated_at = datetime.now(timezone.utc)
+
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="APPOINTMENT_MARKED_NO_SHOW",
+            resource_type="clinic_appointment",
+            resource_id=str(apt.id),
+            details={"previous_status": prev, "queue_token": apt.queue_token, "reason": reason},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "NO_SHOW",
+        "appointment_id": str(apt.id),
+        "appointment_number": apt.appointment_number,
+        "queue_token": apt.queue_token,
+    }
+
+
+def defer_appointment_db(
+    db: Session,
+    tenant_id: str,
+    appointment_id: str,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Defers a waiting or called patient cleanly back to CHECKED_IN with audit entry."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    apt_uuid = uuid.UUID(str(appointment_id))
+
+    apt = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.id == apt_uuid,
+    ).first()
+    if not apt:
+        return {"status": "NOT_FOUND", "message": "Appointment not found"}
+    if apt.status in ("COMPLETED", "CANCELLED", "NO_SHOW"):
+        return {"status": "ERROR", "message": f"Cannot defer appointment with status '{apt.status}'."}
+
+    prev = apt.status
+    if prev == "CALLED":
+        apt.status = "CHECKED_IN"
+    apt.updated_at = datetime.now(timezone.utc)
+    note_tag = f"[DEFERRED:{reason or 'Patient late / deferred by reception'}]"
+    apt.notes = f"{(apt.notes or '').strip()} {note_tag}".strip()
+
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="APPOINTMENT_DEFERRED",
+            resource_type="clinic_appointment",
+            resource_id=str(apt.id),
+            details={"previous_status": prev, "new_status": apt.status, "queue_token": apt.queue_token, "reason": reason},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": apt.status,
+        "deferred": True,
+        "appointment_id": str(apt.id),
+        "appointment_number": apt.appointment_number,
+        "queue_token": apt.queue_token,
     }

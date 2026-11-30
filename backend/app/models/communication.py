@@ -10,6 +10,7 @@ class TenantConversation(Base):
 
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("platform_tenants.id", ondelete="CASCADE"), primary_key=True)
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    branch_id = Column(UUID(as_uuid=True), nullable=True)
     contact_id = Column(UUID(as_uuid=True), nullable=False)
     channel_connection_id = Column(UUID(as_uuid=True), ForeignKey("channel_connections.id"), nullable=False)
     session_key = Column(String(255), nullable=False)
