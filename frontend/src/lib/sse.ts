@@ -58,6 +58,7 @@ export function useClinicSSE(
       "DOCTOR_PAGED",
       "INBOX_UPDATED",
       "PATIENT_UPDATED",
+      "FOLLOWUP_UPDATED",
       "FOLLOW_UP_TASK_ASSIGNED",
       "QUEUE_UPDATED",
       "BRANCH_UPDATED",

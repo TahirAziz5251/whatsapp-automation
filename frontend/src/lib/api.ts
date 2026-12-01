@@ -310,6 +310,48 @@ export const clinicApi = {
       tenantId
     ),
 
+  getFollowUps: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { branch_id?: string | null; filter_mode?: string; search?: string }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.filter_mode) q.set("filter_mode", params.filter_mode);
+    if (params?.search) q.set("search", params.search);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/follow-ups${qs}`, { method: "GET" }, tenantId);
+  },
+
+  createFollowUpTask: (
+    payload: { contact_id: string; task: string; appointment_id?: string; staff_user_id?: string },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) => fetchFromApi<any>("/clinic/follow-ups", { method: "POST", body: JSON.stringify(payload) }, tenantId),
+
+  updateFollowUpStatus: (
+    itemId: string,
+    status: "PENDING" | "CONTACTED" | "COMPLETED" | "DISMISSED",
+    note?: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/follow-ups/${encodeURIComponent(itemId)}/status`,
+      { method: "POST", body: JSON.stringify({ status, note, staff_user_id: staffUserId }) },
+      tenantId
+    ),
+
+  sendFollowUpWhatsApp: (
+    itemId: string,
+    message: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/follow-ups/${encodeURIComponent(itemId)}/send-whatsapp`,
+      { method: "POST", body: JSON.stringify({ message, staff_user_id: staffUserId }) },
+      tenantId
+    ),
+
   callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID, appointmentId?: string) =>
     fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, appointment_id: appointmentId || null }) }, tenantId),
 

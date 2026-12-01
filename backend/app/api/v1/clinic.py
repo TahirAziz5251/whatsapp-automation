@@ -45,6 +45,10 @@ from app.services.clinic_service import (
     update_patient_consent_db,
     open_patient_inbox_db,
     request_duplicate_merge_db,
+    list_followups_db,
+    update_followup_status_db,
+    send_followup_whatsapp_db,
+    create_followup_task_for_contact_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -110,6 +114,24 @@ class PatientConsentRequest(BaseModel):
 class DuplicateMergeRequest(BaseModel):
     duplicate_contact_id: str = Field(...)
     reason: Optional[str] = None
+    staff_user_id: Optional[str] = None
+
+
+class FollowUpCreateRequest(BaseModel):
+    contact_id: str = Field(...)
+    task: str = Field(..., min_length=2, max_length=250)
+    appointment_id: Optional[str] = None
+    staff_user_id: Optional[str] = None
+
+
+class FollowUpStatusUpdateRequest(BaseModel):
+    status: str = Field(..., description="PENDING, CONTACTED, COMPLETED, or DISMISSED")
+    note: Optional[str] = None
+    staff_user_id: Optional[str] = None
+
+
+class FollowUpSendWhatsappRequest(BaseModel):
+    message: str = Field(..., min_length=2, max_length=1500)
     staff_user_id: Optional[str] = None
 
 class ConsultationActionRequest(BaseModel):
@@ -329,6 +351,89 @@ async def request_patient_duplicate_merge(
     if res.get("status") == "ERROR":
         raise HTTPException(status_code=400, detail=res.get("message"))
     await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="PATIENT_UPDATED", data=res)
+    return res
+
+
+@router.get("/follow-ups")
+def list_followups(
+    branch_id: Optional[str] = Query(None),
+    filter_mode: str = Query("all", description="all, tasks, no_shows, reminders, failed, completed"),
+    search: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Follow-ups Queue: Lists real DB post-visit tasks, no-show recalls, due reminders, and failed alerts + KB templates."""
+    return list_followups_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        branch_id=branch_id,
+        filter_mode=filter_mode,
+        search=search,
+    )
+
+
+@router.post("/follow-ups")
+async def create_followup_task_item(
+    payload: FollowUpCreateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Front Desk: Attaches a non-clinical follow-up task onto a patient's appointment."""
+    res = create_followup_task_for_contact_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        contact_id=payload.contact_id,
+        task=payload.task,
+        appointment_id=payload.appointment_id,
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="FOLLOWUP_UPDATED", data=res)
+    return res
+
+
+@router.post("/follow-ups/{item_id}/status")
+async def update_followup_item_status(
+    item_id: str,
+    payload: FollowUpStatusUpdateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Updates follow-up outreach status (PENDING, CONTACTED, COMPLETED, DISMISSED) or retries a failed outbox alert."""
+    res = update_followup_status_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        item_id=item_id,
+        next_status=payload.status,
+        note=payload.note,
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="FOLLOWUP_UPDATED", data=res)
+    return res
+
+
+@router.post("/follow-ups/{item_id}/send-whatsapp")
+async def send_followup_whatsapp_outreach(
+    item_id: str,
+    payload: FollowUpSendWhatsappRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Sends a manual KB-grounded WhatsApp follow-up message (respects opt-out) and logs conversation/outbox."""
+    res = send_followup_whatsapp_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        item_id=item_id,
+        message_text=payload.message,
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="FOLLOWUP_UPDATED", data=res)
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="INBOX_UPDATED", data=res)
     return res
 
 @router.get("/walk-ins/preview")

@@ -3004,11 +3004,7 @@ def get_reception_dashboard_summary_db(
         .all()
     )
 
-    follow_up_count = db.query(ClinicAppointment).filter(
-        ClinicAppointment.tenant_id == tenant_uuid,
-        ClinicAppointment.follow_up_task.isnot(None),
-        ClinicAppointment.follow_up_task != "",
-    ).count()
+    follow_up_count = _count_active_followups_for_badge(db, tenant_uuid, now_local, branch_uuid)
 
     # KPI Calculations
     active_today = [a for a in today_apts if a.status != "CANCELLED"]
@@ -5116,3 +5112,833 @@ def request_duplicate_merge_db(
     db.commit()
 
     return {"status": "PENDING_ADMIN_APPROVAL", "merge_request": merge_info}
+
+
+# ---------------------------------------------------------------------------
+# MILESTONE 7: FOLLOW-UPS & REMINDER OUTREACH WORKSPACE
+# ---------------------------------------------------------------------------
+
+def _resolve_branch_uuid_for_followups(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    branch_id: Optional[str] = None,
+) -> Optional[uuid.UUID]:
+    if not branch_id or branch_id in ("all", "ALL"):
+        return None
+    try:
+        return uuid.UUID(str(branch_id))
+    except ValueError:
+        b = (
+            db.query(ClinicBranch)
+            .filter(
+                ClinicBranch.tenant_id == tenant_uuid,
+                (ClinicBranch.slug == branch_id) | (ClinicBranch.code == str(branch_id).upper()),
+            )
+            .first()
+        )
+        return b.id if b else None
+
+
+def _build_followup_items(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    now_local: datetime,
+    branch_uuid: Optional[uuid.UUID] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Collects all real DB-backed Follow-up items across 4 sources:
+      1) TASK: clinic_appointments with non-empty follow_up_task
+      2) NO_SHOW: missed appointments (last 14d) with no newer active/completed appointment
+      3) REMINDER: upcoming BOOKED/CONFIRMED visits today/tomorrow with reminder_24h_sent=False
+      4) FAILED_ALERT: failed WhatsApp outbox messages in last 7 days
+    Zero synthetic data, zero clinical notes exposed.
+    """
+    from app.models.communication import TenantConversation, TenantMessage, TenantOutboxMessage
+
+    today = now_local.date()
+    cutoff_past = today - timedelta(days=14)
+    tomorrow = today + timedelta(days=1)
+    now_utc = datetime.now(timezone.utc)
+    cutoff_outbox = now_utc - timedelta(days=7)
+
+    docs = {
+        str(d.id): d
+        for d in db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid).all()
+    }
+    branches = {
+        str(b.id): b
+        for b in db.query(ClinicBranch).filter(ClinicBranch.tenant_id == tenant_uuid).all()
+    }
+    contacts = db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
+    contacts_by_id = {str(c.id): c for c in contacts}
+    contacts_by_suffix: Dict[str, PlatformContact] = {}
+    for c in contacts:
+        d = _normalize_phone_digits(c.customer_phone)
+        if len(d) >= 7:
+            contacts_by_suffix[d[-10:]] = c
+
+    apt_q = db.query(ClinicAppointment).filter(ClinicAppointment.tenant_id == tenant_uuid)
+    if branch_uuid:
+        apt_q = apt_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+    all_apts = apt_q.order_by(ClinicAppointment.appointment_date.desc(), ClinicAppointment.slot_time.desc()).all()
+
+    apts_by_contact: Dict[str, List[ClinicAppointment]] = {}
+    for a in all_apts:
+        apts_by_contact.setdefault(str(a.contact_id), []).append(a)
+
+    # Conversation + consent stats in bulk
+    convs = db.query(TenantConversation).filter(TenantConversation.tenant_id == tenant_uuid).all()
+    conv_by_contact: Dict[str, TenantConversation] = {}
+    for cv in convs:
+        cid = str(cv.contact_id)
+        if cid not in conv_by_contact or (
+            cv.last_message_at and (not conv_by_contact[cid].last_message_at or cv.last_message_at > conv_by_contact[cid].last_message_at)
+        ):
+            conv_by_contact[cid] = cv
+
+    cust_msgs = (
+        db.query(TenantMessage.conversation_id, TenantMessage.created_at)
+        .filter(
+            TenantMessage.tenant_id == tenant_uuid,
+            TenantMessage.sender_type == "CUSTOMER",
+        )
+        .order_by(TenantMessage.created_at.asc())
+        .all()
+    )
+    cust_stats_by_conv: Dict[str, Dict[str, Any]] = {}
+    for m_cv, m_ts in cust_msgs:
+        k = str(m_cv)
+        entry = cust_stats_by_conv.setdefault(k, {"count": 0, "first_at": m_ts})
+        entry["count"] += 1
+
+    outbox_rows = (
+        db.query(TenantOutboxMessage)
+        .filter(TenantOutboxMessage.tenant_id == tenant_uuid)
+        .order_by(TenantOutboxMessage.created_at.desc())
+        .all()
+    )
+    outbound_counts: Dict[str, int] = {}
+    failed_outbox: List[TenantOutboxMessage] = []
+    for ob in outbox_rows:
+        d = _normalize_phone_digits(ob.recipient_phone)
+        if len(d) >= 7:
+            suf = d[-10:]
+            outbound_counts[suf] = outbound_counts.get(suf, 0) + 1
+        ob_ts = ob.created_at if (ob.created_at and ob.created_at.tzinfo) else (ob.created_at.replace(tzinfo=timezone.utc) if ob.created_at else None)
+        if ob.status == "FAILED" and ob_ts and ob_ts >= cutoff_outbox:
+            failed_outbox.append(ob)
+
+    def _serialize_item(
+        *,
+        item_id: str,
+        category: str,
+        category_label: str,
+        priority: str,
+        title: str,
+        subtitle: str,
+        due_date: Optional[str],
+        due_label: str,
+        contact: Optional[PlatformContact],
+        apt: Optional[ClinicAppointment] = None,
+        outbox: Optional[TenantOutboxMessage] = None,
+        error_detail: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cid = str(contact.id) if contact else None
+        meta = (contact.metadata_ if contact and isinstance(contact.metadata_, dict) else {})
+        res_map = meta.get("followup_resolutions") if isinstance(meta.get("followup_resolutions"), dict) else {}
+        res_entry = res_map.get(item_id) if isinstance(res_map.get(item_id), dict) else {}
+
+        status_val = str(res_entry.get("status") or "PENDING").upper()
+        if status_val not in ("PENDING", "CONTACTED", "COMPLETED", "DISMISSED"):
+            status_val = "PENDING"
+
+        raw_phone = contact.customer_phone if contact else (outbox.recipient_phone if outbox else "")
+        digits = _normalize_phone_digits(raw_phone)
+        masked_phone = _mask_phone_display(raw_phone) if len(digits) >= 7 else "Not recorded"
+
+        conv = conv_by_contact.get(cid) if cid else None
+        m_stat = cust_stats_by_conv.get(str(conv.id)) if conv else None
+        out_cnt = outbound_counts.get(digits[-10:], 0) if len(digits) >= 7 else 0
+        consent = _derive_patient_consent_status(
+            meta=meta,
+            cust_msg_count=m_stat["count"] if m_stat else 0,
+            first_cust_at=m_stat["first_at"] if m_stat else None,
+            outbound_count=out_cnt,
+            updated_at=contact.updated_at if contact else None,
+        )
+
+        doc = docs.get(str(apt.doctor_id)) if apt else None
+        br = branches.get(str(apt.branch_id)) if (apt and apt.branch_id) else None
+
+        return {
+            "id": item_id,
+            "category": category,
+            "category_label": category_label,
+            "priority": priority,
+            "status": status_val,
+            "title": title,
+            "subtitle": subtitle,
+            "due_date": due_date,
+            "due_label": due_label,
+            "resolution_note": res_entry.get("note"),
+            "resolved_at": res_entry.get("updated_at"),
+            "last_outreach_at": res_entry.get("last_outreach_at"),
+            "contact_id": cid,
+            "patient_code": _patient_short_code(contact) if contact else "EXT",
+            "patient_name": (contact.full_name or contact.push_name or "WhatsApp Patient").strip() if contact else masked_phone,
+            "masked_phone": masked_phone,
+            "has_phone": len(digits) >= 7,
+            "consent": consent,
+            "conversation_id": str(conv.id) if conv else None,
+            "appointment_id": str(apt.id) if apt else None,
+            "appointment_number": apt.appointment_number if apt else None,
+            "queue_token": apt.queue_token if apt else None,
+            "appointment_status": apt.status if apt else None,
+            "doctor_id": str(doc.id) if doc else None,
+            "doctor_name": doc.name if doc else None,
+            "branch_code": br.code if br else None,
+            "outbox_id": str(outbox.id) if outbox else None,
+            "error_detail": error_detail,
+        }
+
+    items: List[Dict[str, Any]] = []
+
+    # 1) Doctor-assigned post-visit tasks
+    for a in all_apts:
+        task_txt = (a.follow_up_task or "").strip()
+        if not task_txt:
+            continue
+        doc = docs.get(str(a.doctor_id))
+        c = contacts_by_id.get(str(a.contact_id))
+        day_lbl = "Today" if a.appointment_date == today else a.appointment_date.strftime("%d %b")
+        items.append(
+            _serialize_item(
+                item_id=f"task:{a.id}",
+                category="TASK",
+                category_label="Post-visit task",
+                priority="normal",
+                title=task_txt,
+                subtitle=f"{a.appointment_number} ({a.queue_token}) • {doc.name if doc else 'Doctor'}",
+                due_date=a.appointment_date.isoformat(),
+                due_label=f"Visit {day_lbl}",
+                contact=c,
+                apt=a,
+            )
+        )
+
+    # 2) Missed / NO_SHOW visits in last 14 days not yet rebooked
+    for a in all_apts:
+        if a.status != "NO_SHOW" or a.appointment_date < cutoff_past:
+            continue
+        cid = str(a.contact_id)
+        has_newer_rebook = any(
+            other.id != a.id
+            and other.appointment_date >= a.appointment_date
+            and other.status in ("BOOKED", "CONFIRMED", "CHECKED_IN", "CALLED", "IN_CONSULTATION", "COMPLETED")
+            for other in apts_by_contact.get(cid, [])
+        )
+        if has_newer_rebook:
+            continue
+        doc = docs.get(str(a.doctor_id))
+        c = contacts_by_id.get(cid)
+        slot_disp = a.slot_time.strftime("%I:%M %p").lstrip("0")
+        day_lbl = "Today" if a.appointment_date == today else a.appointment_date.strftime("%d %b")
+        items.append(
+            _serialize_item(
+                item_id=f"noshow:{a.id}",
+                category="NO_SHOW",
+                category_label="No-show recall",
+                priority="high",
+                title=f"Missed {day_lbl} {slot_disp} visit — call or message to reschedule",
+                subtitle=f"{a.appointment_number} • {doc.name if doc else 'Doctor'}",
+                due_date=a.appointment_date.isoformat(),
+                due_label=f"Missed {day_lbl}",
+                contact=c,
+                apt=a,
+            )
+        )
+
+    # 3) Upcoming Booked/Confirmed appointments due for WhatsApp 24h confirmation
+    for a in all_apts:
+        if a.status not in ("BOOKED", "CONFIRMED"):
+            continue
+        if a.appointment_date not in (today, tomorrow):
+            continue
+        if bool(a.reminder_24h_sent):
+            continue
+        doc = docs.get(str(a.doctor_id))
+        c = contacts_by_id.get(str(a.contact_id))
+        slot_disp = a.slot_time.strftime("%I:%M %p").lstrip("0")
+        day_lbl = "Today" if a.appointment_date == today else "Tomorrow"
+        items.append(
+            _serialize_item(
+                item_id=f"reminder:{a.id}",
+                category="REMINDER",
+                category_label="Reminder due",
+                priority="normal",
+                title=f"Confirm {day_lbl} {slot_disp} slot ({a.queue_token})",
+                subtitle=f"{a.appointment_number} • {doc.name if doc else 'Doctor'}",
+                due_date=a.appointment_date.isoformat(),
+                due_label=f"{day_lbl} {slot_disp}",
+                contact=c,
+                apt=a,
+            )
+        )
+
+    # 4) Failed WhatsApp Outbox alerts
+    for ob in failed_outbox:
+        d = _normalize_phone_digits(ob.recipient_phone)
+        c = contacts_by_suffix.get(d[-10:]) if len(d) >= 7 else None
+        msg_preview = ""
+        if isinstance(ob.payload, dict):
+            msg_preview = str(ob.payload.get("text") or "").strip()[:80]
+        err_txt = str(ob.last_error or "Gateway dispatch failed")[:140]
+        items.append(
+            _serialize_item(
+                item_id=f"outbox:{ob.id}",
+                category="FAILED_ALERT",
+                category_label="Alert failed",
+                priority="high",
+                title=f"WhatsApp alert failed: {err_txt}",
+                subtitle=msg_preview or f"Message type: {ob.message_type}",
+                due_date=ob.created_at.date().isoformat() if ob.created_at else today.isoformat(),
+                due_label="Retry needed",
+                contact=c,
+                outbox=ob,
+                error_detail=err_txt,
+            )
+        )
+
+    return items
+
+
+def _count_active_followups_for_badge(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    now_local: datetime,
+    branch_uuid: Optional[uuid.UUID] = None,
+) -> int:
+    try:
+        items = _build_followup_items(db, tenant_uuid, now_local, branch_uuid)
+        return sum(1 for x in items if x["status"] in ("PENDING", "CONTACTED"))
+    except Exception:
+        return 0
+
+
+def _build_followup_kb_templates(
+    db: Session,
+    tenant: Optional[PlatformTenant],
+    branch_id: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    if not tenant:
+        return []
+    settings_dict = tenant.settings or {}
+    arrival_min = int(settings_dict.get("arrival_minutes") or 15)
+    cancel_hrs = int(settings_dict.get("cancellation_window_hours") or 2)
+
+    branch = (
+        db.query(ClinicBranch)
+        .filter(ClinicBranch.tenant_id == tenant.id, ClinicBranch.status == "ACTIVE")
+        .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+        .first()
+    )
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            b_hit = db.query(ClinicBranch).filter(
+                ClinicBranch.tenant_id == tenant.id, ClinicBranch.id == uuid.UUID(str(branch_id))
+            ).first()
+            if b_hit:
+                branch = b_hit
+        except ValueError:
+            pass
+
+    branch_name = branch.name if branch else tenant.name
+    hours_txt = branch.hours_label if branch else "9:00 AM - 8:00 PM"
+    addr_txt = f" ({branch.address})" if (branch and branch.address) else ""
+
+    templates = [
+        {
+            "id": "tpl-post-visit",
+            "category": "TASK",
+            "label": "Post-visit follow-up",
+            "text": (
+                f"Assalam-o-Alaikum from {branch_name}{addr_txt}. "
+                f"This is a gentle reminder regarding your doctor-recommended follow-up visit. "
+                f"Clinic hours are {hours_txt}. Reply with your preferred day to book a slot."
+            ),
+            "source": f"Tenant & Branch ({branch.code if branch else tenant.slug})",
+        },
+        {
+            "id": "tpl-noshow",
+            "category": "NO_SHOW",
+            "label": "Missed visit reschedule",
+            "text": (
+                f"Assalam-o-Alaikum from {branch_name}. We missed you at your scheduled appointment today. "
+                f"If you would like to reschedule ({hours_txt}), simply reply here with your preferred time."
+            ),
+            "source": "Clinic Reschedule Policy",
+        },
+        {
+            "id": "tpl-reminder",
+            "category": "REMINDER",
+            "label": f"Confirm slot (arrive {arrival_min}m early)",
+            "text": (
+                f"Reminder from {branch_name}{addr_txt}: please arrive {arrival_min} minutes before your slot. "
+                f"Notice period for rescheduling is {cancel_hrs} hours. Reply CONFIRM if attending."
+            ),
+            "source": "Clinic Policy Settings",
+        },
+    ]
+
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+    for doc in kb_docs[:2]:
+        lines = [ln.strip().lstrip("#*- ").strip() for ln in (doc.get("content") or "").splitlines() if ln.strip()]
+        snippet = " ".join(lines)[:200].strip()
+        if snippet:
+            templates.append(
+                {
+                    "id": f"tpl-kb-{doc['id']}",
+                    "category": "ALL",
+                    "label": str(doc["title"])[:28],
+                    "text": snippet,
+                    "source": f"KB v{doc.get('version')} ({doc.get('doc_type')})",
+                }
+            )
+    return templates
+
+
+def list_followups_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    filter_mode: str = "all",
+    search: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns real DB-backed Follow-ups, live category counts, and Knowledge Base outreach templates."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    branch_uuid = _resolve_branch_uuid_for_followups(db, tenant_uuid, branch_id)
+
+    all_items = _build_followup_items(db, tenant_uuid, now_local, branch_uuid)
+    search_q = (search or "").strip().lower()
+
+    counts = {
+        "all_open": 0,
+        "tasks": 0,
+        "no_shows": 0,
+        "reminders": 0,
+        "failed_alerts": 0,
+        "completed": 0,
+    }
+    filtered: List[Dict[str, Any]] = []
+    fm = (filter_mode or "all").strip().lower()
+
+    for it in all_items:
+        if search_q:
+            hay = " ".join(
+                [
+                    str(it.get("patient_name") or ""),
+                    str(it.get("patient_code") or ""),
+                    str(it.get("masked_phone") or ""),
+                    str(it.get("title") or ""),
+                    str(it.get("subtitle") or ""),
+                    str(it.get("queue_token") or ""),
+                    str(it.get("appointment_number") or ""),
+                    str(it.get("doctor_name") or ""),
+                ]
+            ).lower()
+            if search_q not in hay:
+                continue
+
+        is_done = it["status"] in ("COMPLETED", "DISMISSED")
+        if is_done:
+            counts["completed"] += 1
+        else:
+            counts["all_open"] += 1
+            if it["category"] == "TASK":
+                counts["tasks"] += 1
+            elif it["category"] == "NO_SHOW":
+                counts["no_shows"] += 1
+            elif it["category"] == "REMINDER":
+                counts["reminders"] += 1
+            elif it["category"] == "FAILED_ALERT":
+                counts["failed_alerts"] += 1
+
+        if fm == "completed":
+            if not is_done:
+                continue
+        elif fm == "tasks":
+            if is_done or it["category"] != "TASK":
+                continue
+        elif fm == "no_shows":
+            if is_done or it["category"] != "NO_SHOW":
+                continue
+        elif fm == "reminders":
+            if is_done or it["category"] != "REMINDER":
+                continue
+        elif fm == "failed":
+            if is_done or it["category"] != "FAILED_ALERT":
+                continue
+        elif fm == "all":
+            if is_done:
+                continue
+
+        filtered.append(it)
+
+    filtered.sort(
+        key=lambda x: (
+            0 if x["priority"] == "high" else 1,
+            0 if x["status"] == "PENDING" else 1,
+            x.get("due_date") or "",
+        )
+    )
+
+    return {
+        "counts": counts,
+        "items": filtered,
+        "kb_templates": _build_followup_kb_templates(db, tenant, branch_id),
+        "kb_policy": {
+            "privacy_notice": "No clinical consultation notes shown here. Front-desk follow-up tasks & scheduling outreach only.",
+        },
+    }
+
+
+def _resolve_followup_target(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    item_id: str,
+) -> tuple[Optional[PlatformContact], Optional[ClinicAppointment], Optional[Any]]:
+    from app.models.communication import TenantOutboxMessage
+
+    parts = str(item_id or "").split(":", 1)
+    if len(parts) != 2:
+        return None, None, None
+    kind, raw_id = parts
+    try:
+        obj_uuid = uuid.UUID(raw_id)
+    except ValueError:
+        return None, None, None
+
+    if kind in ("task", "noshow", "reminder"):
+        apt = db.query(ClinicAppointment).filter(
+            ClinicAppointment.tenant_id == tenant_uuid,
+            ClinicAppointment.id == obj_uuid,
+        ).first()
+        if not apt:
+            return None, None, None
+        contact = db.query(PlatformContact).filter(
+            PlatformContact.tenant_id == tenant_uuid,
+            PlatformContact.id == apt.contact_id,
+        ).first()
+        return contact, apt, None
+
+    if kind == "outbox":
+        ob = db.query(TenantOutboxMessage).filter(
+            TenantOutboxMessage.tenant_id == tenant_uuid,
+            TenantOutboxMessage.id == obj_uuid,
+        ).first()
+        if not ob:
+            return None, None, None
+        digits = _normalize_phone_digits(ob.recipient_phone)
+        contact = None
+        if len(digits) >= 7:
+            suf = digits[-10:]
+            contact = db.query(PlatformContact).filter(
+                PlatformContact.tenant_id == tenant_uuid,
+                PlatformContact.customer_phone.ilike(f"%{suf}"),
+            ).first()
+        return contact, None, ob
+
+    return None, None, None
+
+
+def update_followup_status_db(
+    db: Session,
+    tenant_id: str,
+    item_id: str,
+    next_status: str,
+    note: Optional[str] = None,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persists follow-up resolution state (PENDING, CONTACTED, COMPLETED, DISMISSED) and retries failed alerts."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+
+    norm_status = str(next_status or "").strip().upper()
+    if norm_status not in ("PENDING", "CONTACTED", "COMPLETED", "DISMISSED"):
+        return {"status": "ERROR", "message": "Invalid follow-up status"}
+
+    contact, apt, ob = _resolve_followup_target(db, tenant_uuid, item_id)
+    if not contact and not apt and not ob:
+        return {"status": "ERROR", "message": "Follow-up item not found"}
+
+    now_utc = datetime.now(timezone.utc)
+    if ob and norm_status == "PENDING":
+        ob.status = "PENDING"
+        ob.next_retry_at = now_utc
+        ob.updated_at = now_utc
+
+    if contact:
+        meta = dict(contact.metadata_ or {})
+        res_map = dict(meta.get("followup_resolutions") or {})
+        prev_entry = dict(res_map.get(item_id) or {})
+        res_map[item_id] = {
+            **prev_entry,
+            "status": norm_status,
+            "note": (note or "").strip() or prev_entry.get("note"),
+            "updated_at": now_utc.isoformat(),
+            "updated_by": staff_user_id or "reception",
+        }
+        meta["followup_resolutions"] = res_map
+        contact.metadata_ = meta
+        flag_modified(contact, "metadata_")
+        contact.updated_at = now_utc
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="OUTBOX_RETRY_QUEUED" if (ob and norm_status == "PENDING") else "FOLLOW_UP_STATUS_UPDATED",
+            resource_type="FOLLOW_UP",
+            resource_id=item_id,
+            details={"status": norm_status, "note": note},
+        )
+    )
+    db.commit()
+
+    return {"status": "SUCCESS", "item_id": item_id, "followup_status": norm_status}
+
+
+def send_followup_whatsapp_db(
+    db: Session,
+    tenant_id: str,
+    item_id: str,
+    message_text: str,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Queues an audited front-desk follow-up WhatsApp message, respecting opt-out consent, and syncs /reception/inbox."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import (
+        TenantAuditEvent,
+        TenantConversation,
+        TenantMessage,
+        TenantOutboxMessage,
+    )
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    clean_msg = (message_text or "").strip()
+    if len(clean_msg) < 2:
+        return {"status": "ERROR", "message": "Message text is required."}
+
+    contact, apt, ob = _resolve_followup_target(db, tenant_uuid, item_id)
+    if not contact and not ob:
+        return {"status": "ERROR", "message": "Follow-up patient record not found."}
+
+    target_phone = contact.customer_phone if contact else (ob.recipient_phone if ob else "")
+    if len(_normalize_phone_digits(target_phone)) < 7:
+        return {"status": "ERROR", "message": "Patient does not have a valid WhatsApp number recorded."}
+
+    meta = dict(contact.metadata_ or {}) if contact else {}
+    if str(meta.get("whatsapp_consent") or "").upper() == "OPTED_OUT":
+        return {
+            "status": "ERROR",
+            "message": "Patient has opted out of WhatsApp outreach. Use phone call or update consent first.",
+        }
+
+    conn = (
+        db.query(ChannelConnection)
+        .filter(ChannelConnection.tenant_id == tenant_uuid, ChannelConnection.status == "CONNECTED")
+        .first()
+    )
+    if not conn:
+        conn = db.query(ChannelConnection).filter(ChannelConnection.tenant_id == tenant_uuid).first()
+
+    now_utc = datetime.now(timezone.utc)
+    if conn:
+        db.add(
+            TenantOutboxMessage(
+                tenant_id=tenant_uuid,
+                channel_connection_id=conn.id,
+                recipient_phone=target_phone,
+                message_type="text",
+                payload={"text": clean_msg},
+                status="PENDING",
+            )
+        )
+
+    conv_id_str = None
+    if contact and conn:
+        conv = (
+            db.query(TenantConversation)
+            .filter(
+                TenantConversation.tenant_id == tenant_uuid,
+                TenantConversation.contact_id == contact.id,
+            )
+            .order_by(TenantConversation.last_message_at.desc())
+            .first()
+        )
+        if not conv:
+            conv = TenantConversation(
+                tenant_id=tenant_uuid,
+                branch_id=apt.branch_id if apt else conn.branch_id,
+                contact_id=contact.id,
+                channel_connection_id=conn.id,
+                session_key=f"desk-{contact.id}",
+                status="ACTIVE",
+                ai_paused=False,
+            )
+            db.add(conv)
+            db.flush()
+        db.add(
+            TenantMessage(
+                tenant_id=tenant_uuid,
+                conversation_id=conv.id,
+                sender_type="HUMAN_STAFF",
+                message_type="text",
+                content=clean_msg,
+                delivery_status="SENT",
+                metadata_={"staff_user_id": staff_user_id or "reception", "source": "follow_up_outreach"},
+            )
+        )
+        conv.last_message_at = now_utc
+        conv_id_str = str(conv.id)
+
+    if apt and item_id.startswith("reminder:"):
+        apt.reminder_24h_sent = True
+        apt.reminder_24h_sent_at = now_utc
+        apt.updated_at = now_utc
+
+    if contact:
+        res_map = dict(meta.get("followup_resolutions") or {})
+        prev_entry = dict(res_map.get(item_id) or {})
+        res_map[item_id] = {
+            **prev_entry,
+            "status": "CONTACTED",
+            "last_outreach_at": now_utc.isoformat(),
+            "updated_at": now_utc.isoformat(),
+            "updated_by": staff_user_id or "reception",
+        }
+        meta["followup_resolutions"] = res_map
+        contact.metadata_ = meta
+        flag_modified(contact, "metadata_")
+        contact.updated_at = now_utc
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="FOLLOW_UP_OUTREACH_SENT",
+            resource_type="FOLLOW_UP",
+            resource_id=item_id,
+            details={"masked_phone": _mask_phone_display(target_phone), "text_length": len(clean_msg)},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "item_id": item_id,
+        "followup_status": "CONTACTED",
+        "conversation_id": conv_id_str,
+        "outbox_enqueued": bool(conn),
+    }
+
+
+def create_followup_task_for_contact_db(
+    db: Session,
+    tenant_id: str,
+    contact_id: str,
+    task: str,
+    appointment_id: Optional[str] = None,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Attaches a non-clinical front-desk follow-up task onto a patient's appointment."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    clean_task = (task or "").strip()
+    if len(clean_task) < 2:
+        return {"status": "ERROR", "message": "Follow-up task description is required."}
+
+    try:
+        c_uuid = uuid.UUID(str(contact_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid patient ID."}
+
+    contact = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == c_uuid,
+    ).first()
+    if not contact:
+        return {"status": "ERROR", "message": "Patient not found."}
+
+    apt = None
+    if appointment_id:
+        try:
+            apt_uuid = uuid.UUID(str(appointment_id))
+            apt = db.query(ClinicAppointment).filter(
+                ClinicAppointment.tenant_id == tenant_uuid,
+                ClinicAppointment.id == apt_uuid,
+            ).first()
+        except ValueError:
+            apt = None
+
+    if not apt:
+        apt = (
+            db.query(ClinicAppointment)
+            .filter(
+                ClinicAppointment.tenant_id == tenant_uuid,
+                ClinicAppointment.contact_id == c_uuid,
+            )
+            .order_by(ClinicAppointment.appointment_date.desc(), ClinicAppointment.created_at.desc())
+            .first()
+        )
+
+    if not apt:
+        return {
+            "status": "ERROR",
+            "message": "Patient has no prior or upcoming appointment to attach a follow-up task to.",
+        }
+
+    apt.follow_up_task = clean_task[:250]
+    apt.updated_at = datetime.now(timezone.utc)
+
+    # Clear any old resolution for this appointment so it appears pending again
+    item_key = f"task:{apt.id}"
+    meta = dict(contact.metadata_ or {})
+    res_map = dict(meta.get("followup_resolutions") or {})
+    if item_key in res_map:
+        res_map.pop(item_key, None)
+        meta["followup_resolutions"] = res_map
+        contact.metadata_ = meta
+        flag_modified(contact, "metadata_")
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="FOLLOW_UP_TASK_ASSIGNED",
+            resource_type="clinic_appointment",
+            resource_id=str(apt.id),
+            details={"follow_up_task": apt.follow_up_task, "queue_token": apt.queue_token},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "item_id": item_key,
+        "appointment_id": str(apt.id),
+        "follow_up_task": apt.follow_up_task,
+    }

@@ -536,7 +536,7 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   </span>
                 </div>
                 <span className="text-[12px] text-gt-muted truncate">
-                  {tenantName} • Real-time PostgreSQL &amp; SSE sync
+                  {tenantName}
                 </span>
               </div>
             </div>

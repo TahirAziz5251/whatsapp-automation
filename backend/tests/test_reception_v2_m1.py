@@ -524,3 +524,122 @@ def test_m6_patients_directory_reveal_consent_open_inbox_and_merge_request():
     finally:
         _cleanup_phone_records(ALPHA_TENANT_ID, phone1)
         _cleanup_phone_records(ALPHA_TENANT_ID, phone2)
+
+
+def test_m7_followups_tasks_noshows_whatsapp_outreach_and_badge_sync():
+    """Verifies M7 /clinic/follow-ups DB+KB sources, opt-out guard, WhatsApp outreach, status completion, and sidebar badge sync."""
+    from app.models.clinic import ClinicDoctor
+    from datetime import date, time as dt_time, timedelta
+
+    client = TestClient(app)
+    phone = "+923009977665"
+    apt_id = None
+    try:
+        # 1. Create test patient & completed appointment
+        p_res = client.post(
+            "/api/v1/clinic/patients",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "full_name": "M7 Followup Patient",
+                "patient_phone": phone,
+                "whatsapp_consent": "OPTED_IN",
+            },
+        )
+        assert p_res.status_code == 200
+        contact_id = p_res.json()["contact_id"]
+
+        db = SessionLocal()
+        try:
+            db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+            doc = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == uuid.UUID(ALPHA_TENANT_ID)).first()
+            assert doc is not None
+            apt = ClinicAppointment(
+                tenant_id=uuid.UUID(ALPHA_TENANT_ID),
+                branch_id=doc.branch_id,
+                appointment_number=f"APT-M7-{uuid.uuid4().hex[:6].upper()}",
+                contact_id=uuid.UUID(contact_id),
+                doctor_id=doc.id,
+                appointment_date=date.today() - timedelta(days=1),
+                slot_time=dt_time(11, 0),
+                symptoms="Routine cardiac follow-up",
+                status="COMPLETED",
+                queue_token="T-M701",
+            )
+            db.add(apt)
+            db.commit()
+            apt_id = str(apt.id)
+        finally:
+            db.close()
+
+        # 2. Attach non-clinical follow-up task via POST /clinic/follow-ups
+        task_text = "ECG report collection after 7 days"
+        c_res = client.post(
+            "/api/v1/clinic/follow-ups",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"contact_id": contact_id, "appointment_id": apt_id, "task": task_text},
+        )
+        assert c_res.status_code == 200
+        item_id = c_res.json()["item_id"]
+
+        # 3. Verify GET /clinic/follow-ups & dashboard badge reconciliation
+        f_res = client.get(
+            "/api/v1/clinic/follow-ups",
+            params={"filter_mode": "tasks", "search": "M7 Followup Patient"},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert f_res.status_code == 200
+        f_data = f_res.json()
+        assert len(f_data["kb_templates"]) >= 3
+        hit = next((x for x in f_data["items"] if x["id"] == item_id), None)
+        assert hit is not None
+        assert hit["title"] == task_text
+        assert hit["status"] == "PENDING"
+
+        s_res1 = client.get("/api/v1/clinic/dashboard-summary", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert s_res1.status_code == 200
+        badge_before = s_res1.json()["sidebar_badges"]["follow_ups"]
+        assert badge_before >= 1
+
+        # 4. Send WhatsApp follow-up outreach -> becomes CONTACTED
+        w_res = client.post(
+            f"/api/v1/clinic/follow-ups/{item_id}/send-whatsapp",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"message": f_data["kb_templates"][0]["text"]},
+        )
+        assert w_res.status_code == 200
+        assert w_res.json()["followup_status"] == "CONTACTED"
+
+        # 5. Mark COMPLETED -> decrements dashboard badge and moves to completed tab
+        d_res = client.post(
+            f"/api/v1/clinic/follow-ups/{item_id}/status",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"status": "COMPLETED", "note": "Patient confirmed next week"},
+        )
+        assert d_res.status_code == 200
+
+        s_res2 = client.get("/api/v1/clinic/dashboard-summary", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert s_res2.status_code == 200
+        assert s_res2.json()["sidebar_badges"]["follow_ups"] == badge_before - 1
+
+        comp_res = client.get(
+            "/api/v1/clinic/follow-ups",
+            params={"filter_mode": "completed", "search": "M7 Followup Patient"},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert comp_res.status_code == 200
+        assert any(x["id"] == item_id and x["status"] == "COMPLETED" for x in comp_res.json()["items"])
+
+        # 6. Opt-out guard blocks manual WhatsApp send
+        client.patch(
+            f"/api/v1/clinic/patients/{contact_id}/consent",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"consent_status": "OPTED_OUT"},
+        )
+        blocked_res = client.post(
+            f"/api/v1/clinic/follow-ups/{item_id}/send-whatsapp",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"message": "Follow up message"},
+        )
+        assert blocked_res.status_code == 400
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, phone)
