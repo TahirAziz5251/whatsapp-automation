@@ -158,11 +158,23 @@ export const clinicApi = {
       body: JSON.stringify({ reason: reason || null }),
     }, tenantId),
 
-  walkIn: (data: { patient_name: string; patient_phone: string; doctor_id: string; symptoms?: string }, tenantId: string = DEFAULT_TENANT_ID) =>
+  walkIn: (data: { patient_name: string; patient_phone: string; doctor_id: string; symptoms?: string; priority?: "NORMAL" | "STAT" }, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/walk-in", { method: "POST", body: JSON.stringify(data) }, tenantId),
 
-  callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID) =>
-    fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId }) }, tenantId),
+  callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID, appointmentId?: string) =>
+    fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, appointment_id: appointmentId || null }) }, tenantId),
+
+  toggleWalkIns: (doctorId: string, paused: boolean, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi("/clinic/doctor/toggle-walk-ins", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, paused }) }, tenantId),
+
+  pageDoctor: (doctorId: string, message?: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi("/clinic/doctor/page", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, message }) }, tenantId),
+
+  transferDoctor: (appointmentId: string, targetDoctorId: string, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi(`/clinic/appointments/${appointmentId}/transfer-doctor`, {
+      method: "POST",
+      body: JSON.stringify({ target_doctor_id: targetDoctorId, reason: reason || null }),
+    }, tenantId),
 
   startConsultation: (appointmentId: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/doctor/start-consultation", { method: "POST", body: JSON.stringify({ appointment_id: appointmentId }) }, tenantId),

@@ -184,3 +184,111 @@ def test_dashboard_summary_and_queue_board_real_reconciliation(client):
         assert noshow_res.json()["status"] == "NO_SHOW"
     finally:
         _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)
+
+
+def test_m3_queue_board_kb_grounding_stat_transfer_pause_and_page(client):
+    normal_phone = "923009998833"
+    stat_phone = "923009998844"
+    _cleanup_phone_records(ALPHA_TENANT_ID, normal_phone)
+    _cleanup_phone_records(ALPHA_TENANT_ID, stat_phone)
+    docs = client.get("/api/v1/clinic/doctors", headers={"X-Tenant-ID": ALPHA_TENANT_ID}).json()
+    doc0 = docs[0]["id"]
+    doc1 = docs[1]["id"]
+    try:
+        # 1. Pause walk-ins on doc0 -> normal walk-in blocked (400), STAT walk-in succeeds
+        p_res = client.post(
+            "/api/v1/clinic/doctor/toggle-walk-ins",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": doc0, "paused": True},
+        )
+        assert p_res.status_code == 200
+        assert p_res.json()["walk_ins_paused"] is True
+
+        blocked = client.post(
+            "/api/v1/clinic/walk-in",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_name": "Paused Walkin Patient",
+                "patient_phone": normal_phone,
+                "doctor_id": doc0,
+                "symptoms": "General cough",
+                "priority": "NORMAL",
+            },
+        )
+        assert blocked.status_code == 400
+
+        # Resume walk-ins & insert Normal first, then STAT with ECG symptom (matches KB #3)
+        client.post(
+            "/api/v1/clinic/doctor/toggle-walk-ins",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": doc0, "paused": False},
+        )
+        n_res = client.post(
+            "/api/v1/clinic/walk-in",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_name": "Normal Queue Patient",
+                "patient_phone": normal_phone,
+                "doctor_id": doc0,
+                "symptoms": "Routine consultation",
+                "priority": "NORMAL",
+            },
+        )
+        assert n_res.status_code == 200
+        normal_apt_id = n_res.json()["appointment_id"]
+
+        s_res = client.post(
+            "/api/v1/clinic/walk-in",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_name": "STAT ECG Patient",
+                "patient_phone": stat_phone,
+                "doctor_id": doc0,
+                "symptoms": "Chest tightness needs ECG",
+                "priority": "STAT",
+            },
+        )
+        assert s_res.status_code == 200
+        stat_apt_id = s_res.json()["appointment_id"]
+        assert s_res.json()["queue_token"].startswith("S-")
+
+        # 2. Board returns STAT ahead of NORMAL, KB hints on ECG, kb_policy, yesterday_completed, recent_events
+        b_res = client.get("/api/v1/clinic/queue/board", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert b_res.status_code == 200
+        board = b_res.json()
+        assert "yesterday_completed" in board["summary"]
+        assert "completed_delta_vs_yesterday" in board["summary"]
+        assert "kb_policy" in board and len(board["kb_policy"]["active_documents"]) >= 1
+        assert isinstance(board["recent_events"], list) and len(board["recent_events"]) >= 1
+
+        col0 = next(c for c in board["doctors"] if c["doctor"]["id"] == doc0)
+        wait_ids = [w["id"] for w in col0["waiting_queue"]]
+        assert wait_ids.index(stat_apt_id) < wait_ids.index(normal_apt_id)
+        stat_item = next(w for w in col0["waiting_queue"] if w["id"] == stat_apt_id)
+        assert stat_item["priority"] == "STAT"
+        assert len(stat_item["kb_prep_hints"]) >= 1
+
+        # 3. Transfer normal patient to doc1 & Page doc1
+        t_res = client.post(
+            f"/api/v1/clinic/appointments/{normal_apt_id}/transfer-doctor",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"target_doctor_id": doc1, "reason": "Load balancing"},
+        )
+        assert t_res.status_code == 200
+        assert t_res.json()["status"] == "TRANSFERRED"
+
+        pg_res = client.post(
+            "/api/v1/clinic/doctor/page",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": doc1, "message": "Transferred patient waiting"},
+        )
+        assert pg_res.status_code == 200
+        assert pg_res.json()["status"] == "PAGED"
+    finally:
+        client.post(
+            "/api/v1/clinic/doctor/toggle-walk-ins",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": doc0, "paused": False},
+        )
+        _cleanup_phone_records(ALPHA_TENANT_ID, normal_phone)
+        _cleanup_phone_records(ALPHA_TENANT_ID, stat_phone)

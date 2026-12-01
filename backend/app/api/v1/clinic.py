@@ -29,6 +29,9 @@ from app.services.clinic_service import (
     mark_arrived_db,
     mark_no_show_db,
     defer_appointment_db,
+    toggle_walk_ins_db,
+    page_doctor_db,
+    transfer_appointment_doctor_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -48,9 +51,23 @@ class WalkInRequest(BaseModel):
     patient_phone: str = Field(..., min_length=10)
     doctor_id: str = Field(...)
     symptoms: Optional[str] = "Walk-in Urgent Consultation"
+    priority: str = Field("NORMAL", description="NORMAL or STAT")
 
 class CallNextRequest(BaseModel):
     doctor_id: str = Field(...)
+    appointment_id: Optional[str] = None
+
+class WalkInPauseRequest(BaseModel):
+    doctor_id: str = Field(...)
+    paused: bool = Field(...)
+
+class PageDoctorRequest(BaseModel):
+    doctor_id: str = Field(...)
+    message: Optional[str] = "Front desk requires cabin attention"
+
+class TransferDoctorRequest(BaseModel):
+    target_doctor_id: str = Field(...)
+    reason: Optional[str] = None
 
 class ConsultationActionRequest(BaseModel):
     appointment_id: str = Field(...)
@@ -248,7 +265,8 @@ async def create_walk_in_entry(
         patient_name=payload.patient_name,
         patient_phone=payload.patient_phone,
         doctor_id=payload.doctor_id,
-        symptoms=payload.symptoms
+        symptoms=payload.symptoms,
+        priority=payload.priority,
     )
     if result.get("status") == "ERROR":
         raise HTTPException(status_code=400, detail=result.get("message"))
@@ -267,8 +285,8 @@ async def call_next_patient(
     x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
     db: Session = Depends(get_tenant_db)
 ):
-    """Doctor Dashboard: Call Next waiting patient into consultation room."""
-    result = call_next_patient_db(db, x_tenant_id, payload.doctor_id)
+    """Doctor/Reception Queue: Call Next waiting patient (or targeted CHECKED_IN patient) into consultation room."""
+    result = call_next_patient_db(db, x_tenant_id, payload.doctor_id, appointment_id=payload.appointment_id)
 
     if result.get("status") == "PATIENT_CALLED":
         # Broadcast real-time event to Reception & Patient screens
@@ -349,6 +367,69 @@ async def toggle_doctor_break(
         tenant_id=x_tenant_id,
         event_type="DOCTOR_BREAK_TOGGLED",
         data=result
+    )
+    return result
+
+@router.post("/doctor/toggle-walk-ins")
+async def toggle_doctor_walk_ins(
+    payload: WalkInPauseRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Queue Board: Pause/Resume regular walk-in intake per doctor."""
+    result = toggle_walk_ins_db(db, x_tenant_id, payload.doctor_id, payload.paused)
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result,
+    )
+    return result
+
+@router.post("/doctor/page")
+async def page_doctor_cabin(
+    payload: PageDoctorRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Queue Board: Pages doctor cabin and logs real audit/SSE alert."""
+    result = page_doctor_db(db, x_tenant_id, payload.doctor_id, message=payload.message)
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="DOCTOR_PAGED",
+        data=result,
+    )
+    return result
+
+@router.post("/appointments/{appointment_id}/transfer-doctor")
+async def transfer_appointment_doctor(
+    appointment_id: str,
+    payload: TransferDoctorRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Queue Board: Transfers an active/waiting appointment to another doctor."""
+    result = transfer_appointment_doctor_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        appointment_id=appointment_id,
+        target_doctor_id=payload.target_doctor_id,
+        reason=payload.reason,
+    )
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=result.get("message"))
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result,
     )
     return result
 

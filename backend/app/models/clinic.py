@@ -46,6 +46,8 @@ class ClinicDoctor(Base):
     is_active = Column(Boolean, default=True)
     is_on_break = Column(Boolean, default=False)
     break_reason = Column(String(255), nullable=True)
+    walk_ins_paused = Column(Boolean, default=False, nullable=False)
+    break_started_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -91,6 +93,7 @@ class ClinicAppointment(Base):
     slot_time = Column(Time, nullable=False)
     symptoms = Column(Text, nullable=True)
     status = Column(String(20), nullable=False, default="BOOKED")
+    priority = Column(String(16), nullable=False, default="NORMAL")
     queue_token = Column(String(30), nullable=False)
     cancellation_reason = Column(Text, nullable=True)
     notes = Column(Text, nullable=True)

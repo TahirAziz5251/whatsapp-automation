@@ -1607,12 +1607,14 @@ def walk_in_entry_db(
     patient_name: str,
     patient_phone: str,
     doctor_id: str,
-    symptoms: Optional[str] = None
+    symptoms: Optional[str] = None,
+    priority: str = "NORMAL",
 ) -> Dict[str, Any]:
     """Registers a walk-in patient immediately at reception and marks them as CHECKED_IN."""
     db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
     tenant_uuid = uuid.UUID(str(tenant_id))
     clean_phone = "".join(filter(str.isdigit, patient_phone))
+    norm_priority = "STAT" if str(priority or "").strip().upper() == "STAT" else "NORMAL"
 
     # 1. Upsert Contact
     contact = db.query(PlatformContact).filter(
@@ -1644,6 +1646,12 @@ def walk_in_entry_db(
     if not doctor:
         return {"status": "ERROR", "message": "No active doctor found."}
 
+    if getattr(doctor, "walk_ins_paused", False) and norm_priority != "STAT":
+        return {
+            "status": "ERROR",
+            "message": f"Walk-ins are currently paused for {doctor.name}. Use Emergency / STAT priority if urgent.",
+        }
+
     # 3. Create Appointment marked as CHECKED_IN (Atomic with Advisory Lock)
     _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
     apt_num = f"APT-W-{now_local.strftime('%Y%m')}-{uuid.uuid4().hex[:5].upper()}"
@@ -1659,7 +1667,8 @@ def walk_in_entry_db(
     ).count()
 
     token_prefix = doctor.name.split()[-1][0].upper() if doctor.name else "W"
-    queue_token = f"W-{token_prefix}{str(count_today + 1).zfill(2)}"
+    series_prefix = "S" if norm_priority == "STAT" else "W"
+    queue_token = f"{series_prefix}-{token_prefix}{str(count_today + 1).zfill(2)}"
 
     apt = ClinicAppointment(
         tenant_id=tenant_uuid,
@@ -1669,8 +1678,9 @@ def walk_in_entry_db(
         doctor_id=doctor.id,
         appointment_date=today,
         slot_time=now_local.time(),
-        symptoms=symptoms or "Walk-in Urgent Consultation",
+        symptoms=symptoms or ("Emergency STAT Consultation" if norm_priority == "STAT" else "Walk-in Urgent Consultation"),
         status="CHECKED_IN",
+        priority=norm_priority,
         queue_token=queue_token
     )
     db.add(apt)
@@ -1700,6 +1710,26 @@ def walk_in_entry_db(
         queue.total_booked += 1
         queue.total_checked_in += 1
 
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="VIP_WALK_IN_ADDED" if norm_priority == "STAT" else "WALK_IN_ADDED",
+            resource_type="clinic_appointment",
+            resource_id=str(apt.id),
+            details={
+                "queue_token": queue_token,
+                "patient_name": patient_name,
+                "doctor_id": str(doctor.id),
+                "doctor_name": doctor.name,
+                "room_number": doctor.room_number,
+                "priority": norm_priority,
+            },
+        )
+    )
+
     db.commit()
 
     return {
@@ -1709,9 +1739,11 @@ def walk_in_entry_db(
         "queue_token": queue_token,
         "patient_name": patient_name,
         "patient_phone": clean_phone,
+        "doctor_id": str(doctor.id),
         "doctor_name": doctor.name,
         "room_number": doctor.room_number,
         "symptoms": apt.symptoms,
+        "priority": norm_priority,
         "is_walk_in": True
     }
 
@@ -1719,9 +1751,10 @@ def walk_in_entry_db(
 def call_next_patient_db(
     db: Session,
     tenant_id: str,
-    doctor_id: str
+    doctor_id: str,
+    appointment_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Doctor Dashboard: Calls the next waiting patient in queue.
+    """Doctor/Reception Queue: Calls next STAT/waiting patient or a targeted CHECKED_IN appointment.
     Exactly one waiting visit is called per doctor; repeated taps never duplicate calls or notifications.
     """
     db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
@@ -1789,8 +1822,8 @@ def call_next_patient_db(
             "queue_token": apt.queue_token
         }
 
-    # 3. Find earliest CHECKED_IN patient waiting
-    next_apt = db.query(ClinicAppointment, PlatformContact).join(
+    # 3. Find targeted CHECKED_IN patient (if provided) or earliest STAT-prioritized CHECKED_IN patient
+    base_q = db.query(ClinicAppointment, PlatformContact).join(
         PlatformContact,
         (ClinicAppointment.tenant_id == PlatformContact.tenant_id) &
         (ClinicAppointment.contact_id == PlatformContact.id)
@@ -1799,7 +1832,18 @@ def call_next_patient_db(
         ClinicAppointment.doctor_id == doctor.id,
         ClinicAppointment.appointment_date == today,
         ClinicAppointment.status == "CHECKED_IN"
-    ).order_by(ClinicAppointment.created_at.asc()).first()
+    )
+    if appointment_id:
+        try:
+            target_apt_uuid = uuid.UUID(str(appointment_id))
+            next_apt = base_q.filter(ClinicAppointment.id == target_apt_uuid).first()
+        except ValueError:
+            next_apt = None
+    else:
+        next_apt = base_q.order_by(
+            (ClinicAppointment.priority == "STAT").desc(),
+            ClinicAppointment.created_at.asc()
+        ).first()
 
     if not next_apt:
         return {
@@ -1861,7 +1905,13 @@ def call_next_patient_db(
         action="PATIENT_CALLED",
         resource_type="clinic_appointment",
         resource_id=str(apt.id),
-        details={"queue_token": apt.queue_token, "doctor_name": doctor.name}
+        details={
+            "queue_token": apt.queue_token,
+            "patient_name": contact.full_name or contact.push_name or "Patient",
+            "doctor_name": doctor.name,
+            "room_number": doctor.room_number,
+            "priority": getattr(apt, "priority", "NORMAL"),
+        }
     )
     db.add(audit)
 
@@ -2077,6 +2127,7 @@ def toggle_doctor_break_db(
 
     doctor.is_on_break = on_break
     doctor.break_reason = reason if on_break else None
+    doctor.break_started_at = datetime.now(timezone.utc) if on_break else None
     doctor.updated_at = datetime.now(timezone.utc)
 
     # Update Live Queue status if on break
@@ -2098,7 +2149,12 @@ def toggle_doctor_break_db(
         action="DOCTOR_BREAK_TOGGLED",
         resource_type="clinic_doctor",
         resource_id=str(doctor.id),
-        details={"is_on_break": on_break, "break_reason": doctor.break_reason}
+        details={
+            "doctor_name": doctor.name,
+            "room_number": doctor.room_number,
+            "is_on_break": on_break,
+            "break_reason": doctor.break_reason,
+        }
     )
     db.add(audit)
     db.commit()
@@ -3128,19 +3184,153 @@ def get_reception_dashboard_summary_db(
     }
 
 
+def _load_active_kb_docs_for_tenant(db: Session, tenant: Optional[PlatformTenant]) -> List[Dict[str, Any]]:
+    """Loads active knowledge_documents rows for the tenant/template for dynamic policy & prep grounding."""
+    if not tenant:
+        return []
+    try:
+        rows = db.execute(
+            text(
+                "SELECT id, title, doc_type, version, content "
+                "FROM knowledge_documents "
+                "WHERE status = 'ACTIVE' AND business_code IN (:slug, :tpl_id, 'HOSP_HEALTH') "
+                "ORDER BY id ASC"
+            ),
+            {"slug": tenant.slug, "tpl_id": tenant.business_template_id},
+        ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "title": r[1],
+                "doc_type": r[2],
+                "version": r[3],
+                "content": r[4] or "",
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
+
+
+def _match_kb_prep_hints(symptoms: Optional[str], kb_docs: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Matches appointment symptoms against real Knowledge Base documents without hallucinating."""
+    sym = (symptoms or "").strip().lower()
+    if not sym or not kb_docs:
+        return []
+    stop = {"walk", "walk-in", "urgent", "consultation", "visit", "checkup", "general", "patient", "pain", "follow", "followup", "follow-up"}
+    tokens = [w.strip(".,;:!?()/") for w in sym.split() if len(w.strip(".,;:!?()/")) >= 3 and w.strip(".,;:!?()/") not in stop]
+    if not tokens:
+        return []
+    hints: List[Dict[str, str]] = []
+    for doc in kb_docs:
+        content = doc.get("content") or ""
+        lower_c = content.lower()
+        if any(tok in lower_c for tok in tokens):
+            # Extract most relevant sentence containing matched token
+            matched_sentence = ""
+            for sent in content.replace("\n", ". ").split(". "):
+                s_clean = sent.strip()
+                if s_clean and any(tok in s_clean.lower() for tok in tokens):
+                    matched_sentence = s_clean
+                    break
+            if not matched_sentence:
+                matched_sentence = content[:180].strip()
+            hints.append(
+                {
+                    "doc_id": str(doc["id"]),
+                    "doc_title": doc["title"],
+                    "doc_type": doc["doc_type"],
+                    "snippet": matched_sentence[:200],
+                }
+            )
+    return hints[:2]
+
+
+def _format_audit_event_for_feed(ev: Any, now_utc: datetime) -> Dict[str, Any]:
+    """Formats a real TenantAuditEvent row for the Reception Live Queue Feed."""
+    d = ev.details if isinstance(getattr(ev, "details", None), dict) else {}
+    action = getattr(ev, "action", "QUEUE_UPDATED")
+    token = d.get("queue_token") or ""
+    p_name = d.get("patient_name") or ""
+    doc_name = d.get("doctor_name") or ""
+    room = d.get("room_number") or ""
+
+    if action == "PATIENT_CALLED":
+        title = f"Token {token} called{f' to {room}' if room else ''}"
+        subtitle = f"{p_name or 'Patient'} • {doc_name}".strip(" •")
+    elif action in ("VIP_WALK_IN_ADDED", "WALK_IN_ADDED"):
+        tag = "STAT Priority" if action == "VIP_WALK_IN_ADDED" else "Walk-in"
+        title = f"{tag} {token} checked in"
+        subtitle = f"{p_name or 'Patient'} • {doc_name}".strip(" •")
+    elif action == "DOCTOR_BREAK_TOGGLED":
+        on_b = bool(d.get("is_on_break"))
+        title = f"{doc_name or 'Doctor'} {'started break' if on_b else 'resumed cabin'}"
+        subtitle = d.get("break_reason") or ("Cabin paused" if on_b else "Accepting patients")
+    elif action == "DELAY_BROADCASTED":
+        title = f"Delay broadcast (+{d.get('delay_minutes', '')}m) for {doc_name or 'Doctor'}"
+        subtitle = d.get("reason") or "Waiting patients notified via WhatsApp"
+    elif action == "APPOINTMENT_TRANSFERRED":
+        title = f"Token {token} transferred to {d.get('to_doctor_name') or 'another doctor'}"
+        reason_txt = d.get("reason")
+        subtitle = f"From {d.get('from_doctor_name') or 'previous doctor'}" + (f" • {reason_txt}" if reason_txt else "")
+    elif action == "DOCTOR_WALKINS_TOGGLED":
+        paused = bool(d.get("walk_ins_paused"))
+        title = f"{doc_name or 'Doctor'} {'paused walk-ins' if paused else 'reopened walk-ins'}"
+        subtitle = "STAT emergencies still permitted" if paused else "Normal walk-ins active"
+    elif action == "DOCTOR_PAGED":
+        title = f"Paged {doc_name or 'Doctor'}{f' ({room})' if room else ''}"
+        subtitle = d.get("message") or "Desk requested cabin attention"
+    elif action == "APPOINTMENT_DEFERRED":
+        title = f"Token {token} deferred back to waiting lounge"
+        subtitle = d.get("reason") or "Deferred by reception"
+    elif action == "APPOINTMENT_MARKED_NO_SHOW":
+        title = f"Token {token} marked No-show"
+        subtitle = d.get("reason") or "Patient did not arrive"
+    elif action == "CONSULTATION_STARTED":
+        title = f"Token {token} entered consultation"
+        subtitle = f"{doc_name}{f' ({room})' if room else ''}".strip()
+    elif action == "CONSULTATION_COMPLETED":
+        title = f"Visit completed for Token {token}"
+        subtitle = doc_name or "Discharged"
+    else:
+        title = action.replace("_", " ").title()
+        subtitle = token or doc_name or ""
+
+    ts = getattr(ev, "created_at", None)
+    minutes_ago = 0
+    if ts:
+        ts_utc = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        minutes_ago = max(0, int((now_utc - ts_utc.astimezone(timezone.utc)).total_seconds() // 60))
+
+    return {
+        "id": str(ev.id),
+        "action": action,
+        "title": title,
+        "subtitle": subtitle,
+        "created_at": ts.isoformat() if ts else None,
+        "minutes_ago": minutes_ago,
+    }
+
+
 def get_live_queue_board_db(
     db: Session,
     tenant_id: str,
     branch_id: Optional[str] = None,
     doctor_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Multi-doctor Live Patient Queue Board backed exclusively by PostgreSQL records."""
+    """Multi-doctor Live Patient Queue Board backed exclusively by PostgreSQL & Knowledge Base records."""
     db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
     tenant_uuid = uuid.UUID(str(tenant_id))
     _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
     today = now_local.date()
+    yesterday = today - timedelta(days=1)
     today_weekday = today.strftime("%A").lower()
     now_utc = datetime.now(timezone.utc)
+
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    tenant_settings = (tenant.settings or {}) if tenant else {}
+    arrival_grace_min = int(tenant_settings.get("arrival_minutes") or 15)
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
 
     branch_uuid = None
     if branch_id and branch_id not in ("all", "ALL"):
@@ -3177,6 +3367,15 @@ def get_live_queue_board_db(
         apt_q = apt_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
     apts = apt_q.order_by(ClinicAppointment.slot_time.asc(), ClinicAppointment.created_at.asc()).all()
 
+    yday_q = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.appointment_date == yesterday,
+        ClinicAppointment.status == "COMPLETED",
+    )
+    if branch_uuid:
+        yday_q = yday_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+    yesterday_completed = yday_q.count()
+
     contacts_by_id = {
         str(c.id): c
         for c in db.query(PlatformContact).filter(PlatformContact.tenant_id == tenant_uuid).all()
@@ -3184,7 +3383,7 @@ def get_live_queue_board_db(
 
     def _board_item(a: ClinicAppointment) -> Dict[str, Any]:
         c = contacts_by_id.get(str(a.contact_id))
-        is_walkin = str(a.appointment_number or "").startswith("APT-W-") or str(a.queue_token or "").startswith("W-")
+        is_walkin = str(a.appointment_number or "").startswith("APT-W-") or str(a.queue_token or "").startswith(("W-", "S-"))
         ref_ts = a.consultation_started_at if a.status == "IN_CONSULTATION" else (a.updated_at or a.created_at)
         minutes_val = 0
         if ref_ts:
@@ -3201,15 +3400,20 @@ def get_live_queue_board_db(
             "masked_phone": _mask_phone_display(c.customer_phone if c else ""),
             "slot_time": a.slot_time.strftime("%I:%M %p"),
             "status": a.status,
+            "priority": getattr(a, "priority", "NORMAL") or "NORMAL",
             "visit_type": "WALK_IN" if is_walkin else "BOOKED",
             "symptoms": a.symptoms or "",
+            "kb_prep_hints": _match_kb_prep_hints(a.symptoms, kb_docs),
             "elapsed_or_waited_minutes": minutes_val,
             "late_minutes": late_min,
+            "arrival_grace_minutes": arrival_grace_min,
         }
 
     doctor_columns: List[Dict[str, Any]] = []
     all_wait_mins: List[int] = []
     all_durations: List[int] = []
+    occupied_rooms: List[str] = []
+    called_tokens: List[str] = []
     total_in_consult = 0
     total_waiting = 0
     total_called = 0
@@ -3222,7 +3426,10 @@ def get_live_queue_board_db(
 
         now_serving_raw = next((a for a in d_apts if a.status == "IN_CONSULTATION"), None)
         called_raw = next((a for a in d_apts if a.status == "CALLED"), None)
-        waiting_raw = [a for a in d_apts if a.status == "CHECKED_IN"]
+        waiting_raw = sorted(
+            [a for a in d_apts if a.status == "CHECKED_IN"],
+            key=lambda a: (0 if (getattr(a, "priority", "NORMAL") == "STAT") else 1, a.created_at or now_utc),
+        )
         pending_raw = [a for a in d_apts if a.status in ("BOOKED", "CONFIRMED")]
         completed_raw = [a for a in d_apts if a.status == "COMPLETED"]
 
@@ -3231,8 +3438,13 @@ def get_live_queue_board_db(
         waiting_queue = [_board_item(a) for a in waiting_raw]
         pending_arrivals = [_board_item(a) for a in pending_raw]
 
-        total_in_consult += 1 if now_serving else 0
-        total_called += 1 if called_patient else 0
+        if now_serving:
+            total_in_consult += 1
+            if d.room_number:
+                occupied_rooms.append(d.room_number)
+        if called_patient:
+            total_called += 1
+            called_tokens.append(called_patient["queue_token"])
         total_waiting += len(waiting_queue)
         total_completed += len(completed_raw)
         all_wait_mins.extend([w["elapsed_or_waited_minutes"] for w in waiting_queue])
@@ -3242,6 +3454,13 @@ def get_live_queue_board_db(
         if d_scheds:
             sched_win = f"{d_scheds[0].start_time.strftime('%I:%M %p')} - {d_scheds[0].end_time.strftime('%I:%M %p')}"
 
+        break_elapsed_minutes = 0
+        if getattr(d, "is_on_break", False):
+            b_ts = getattr(d, "break_started_at", None) or getattr(d, "updated_at", None)
+            if b_ts:
+                b_utc = b_ts if b_ts.tzinfo else b_ts.replace(tzinfo=timezone.utc)
+                break_elapsed_minutes = max(0, int((now_utc - b_utc.astimezone(timezone.utc)).total_seconds() // 60))
+
         cabin_state = "BREAK" if getattr(d, "is_on_break", False) else ("IN_CABIN" if now_serving else ("CALLED" if called_patient else ("AVAILABLE" if (d_scheds or d_apts) else "OFF_TODAY")))
         doctor_columns.append(
             {
@@ -3250,8 +3469,11 @@ def get_live_queue_board_db(
                     "name": d.name,
                     "specialty": d.specialty,
                     "room_number": d.room_number,
+                    "fee_pkr": float(d.fee_pkr or 0),
                     "is_on_break": bool(getattr(d, "is_on_break", False)),
                     "break_reason": getattr(d, "break_reason", None),
+                    "break_elapsed_minutes": break_elapsed_minutes,
+                    "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
                     "on_duty_today": bool(d_scheds or d_apts),
                     "schedule_window": sched_win,
                     "cabin_state": cabin_state,
@@ -3268,18 +3490,250 @@ def get_live_queue_board_db(
 
     avg_service_minutes = int(round((sum(all_durations) / len(all_durations)) / 60)) if all_durations else None
 
+    from app.models.communication import TenantAuditEvent
+    day_start_local = datetime.combine(today, time.min, tzinfo=now_local.tzinfo)
+    day_start_utc = day_start_local.astimezone(timezone.utc)
+    recent_events: List[Dict[str, Any]] = []
+    try:
+        ev_rows = (
+            db.query(TenantAuditEvent)
+            .filter(
+                TenantAuditEvent.tenant_id == tenant_uuid,
+                TenantAuditEvent.created_at >= day_start_utc,
+                TenantAuditEvent.action.in_(
+                    [
+                        "PATIENT_CALLED",
+                        "CONSULTATION_STARTED",
+                        "CONSULTATION_COMPLETED",
+                        "DELAY_BROADCASTED",
+                        "DOCTOR_BREAK_TOGGLED",
+                        "DOCTOR_WALKINS_TOGGLED",
+                        "DOCTOR_PAGED",
+                        "WALK_IN_ADDED",
+                        "VIP_WALK_IN_ADDED",
+                        "APPOINTMENT_TRANSFERRED",
+                        "APPOINTMENT_DEFERRED",
+                        "APPOINTMENT_MARKED_NO_SHOW",
+                    ]
+                ),
+            )
+            .order_by(TenantAuditEvent.created_at.desc())
+            .limit(20)
+            .all()
+        )
+        recent_events = [_format_audit_event_for_feed(ev, now_utc) for ev in ev_rows]
+    except Exception:
+        recent_events = []
+
     return {
         "date": today.strftime("%Y-%m-%d"),
         "summary": {
             "in_consultation": total_in_consult,
+            "occupied_rooms": occupied_rooms,
             "waiting_lounge": total_waiting,
             "called_walking": total_called,
+            "called_tokens": called_tokens,
             "completed_today": total_completed,
+            "yesterday_completed": yesterday_completed,
+            "completed_delta_vs_yesterday": total_completed - yesterday_completed,
             "avg_service_minutes": avg_service_minutes,
             "longest_wait_minutes": max(all_wait_mins) if all_wait_mins else 0,
             "active_doctors_count": sum(1 for col in doctor_columns if col["doctor"]["on_duty_today"]),
+            "total_in_flow": total_in_consult + total_called + total_waiting + sum(len(c["pending_arrivals"]) for c in doctor_columns),
         },
+        "kb_policy": {
+            "arrival_minutes": arrival_grace_min,
+            "cancellation_window_hours": int(tenant_settings.get("cancellation_window_hours") or 2),
+            "emergency_number": tenant_settings.get("emergency_number") or "1122",
+            "active_documents": [
+                {"id": d["id"], "title": d["title"], "doc_type": d["doc_type"], "version": d["version"]}
+                for d in kb_docs
+            ],
+        },
+        "recent_events": recent_events,
         "doctors": doctor_columns,
+    }
+
+
+def toggle_walk_ins_db(
+    db: Session,
+    tenant_id: str,
+    doctor_id: str,
+    paused: bool,
+) -> Dict[str, Any]:
+    """Toggles whether a doctor accepts regular walk-ins today (STAT emergencies stay allowed)."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        doc_uuid = uuid.UUID(str(doctor_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid doctor_id"}
+
+    doctor = db.query(ClinicDoctor).filter(
+        ClinicDoctor.tenant_id == tenant_uuid,
+        ClinicDoctor.id == doc_uuid,
+    ).first()
+    if not doctor:
+        return {"status": "ERROR", "message": "Doctor not found"}
+
+    doctor.walk_ins_paused = bool(paused)
+    doctor.updated_at = datetime.now(timezone.utc)
+
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="DOCTOR_WALKINS_TOGGLED",
+            resource_type="clinic_doctor",
+            resource_id=str(doctor.id),
+            details={
+                "doctor_name": doctor.name,
+                "room_number": doctor.room_number,
+                "walk_ins_paused": doctor.walk_ins_paused,
+            },
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "doctor_id": str(doctor.id),
+        "doctor_name": doctor.name,
+        "walk_ins_paused": doctor.walk_ins_paused,
+    }
+
+
+def page_doctor_db(
+    db: Session,
+    tenant_id: str,
+    doctor_id: str,
+    message: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Logs a real desk page alert to a doctor cabin and broadcasts via SSE."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        doc_uuid = uuid.UUID(str(doctor_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid doctor_id"}
+
+    doctor = db.query(ClinicDoctor).filter(
+        ClinicDoctor.tenant_id == tenant_uuid,
+        ClinicDoctor.id == doc_uuid,
+    ).first()
+    if not doctor:
+        return {"status": "ERROR", "message": "Doctor not found"}
+
+    clean_msg = (message or "Front desk requires cabin attention").strip()
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="DOCTOR_PAGED",
+            resource_type="clinic_doctor",
+            resource_id=str(doctor.id),
+            details={
+                "doctor_name": doctor.name,
+                "room_number": doctor.room_number,
+                "message": clean_msg,
+            },
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "PAGED",
+        "doctor_id": str(doctor.id),
+        "doctor_name": doctor.name,
+        "room_number": doctor.room_number,
+        "message": clean_msg,
+    }
+
+
+def transfer_appointment_doctor_db(
+    db: Session,
+    tenant_id: str,
+    appointment_id: str,
+    target_doctor_id: str,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Transfers an active waiting/booked/called appointment to another active doctor."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        apt_uuid = uuid.UUID(str(appointment_id))
+        target_doc_uuid = uuid.UUID(str(target_doctor_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid UUID supplied"}
+
+    apt = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.id == apt_uuid,
+    ).first()
+    if not apt:
+        return {"status": "NOT_FOUND", "message": "Appointment not found"}
+    if apt.status in ("COMPLETED", "CANCELLED", "NO_SHOW", "IN_CONSULTATION"):
+        return {"status": "ERROR", "message": f"Cannot transfer appointment while status is '{apt.status}'."}
+    if apt.doctor_id == target_doc_uuid:
+        return {"status": "ERROR", "message": "Patient is already assigned to this doctor."}
+
+    from_doc = db.query(ClinicDoctor).filter(
+        ClinicDoctor.tenant_id == tenant_uuid,
+        ClinicDoctor.id == apt.doctor_id,
+    ).first()
+    to_doc = db.query(ClinicDoctor).filter(
+        ClinicDoctor.tenant_id == tenant_uuid,
+        ClinicDoctor.id == target_doc_uuid,
+        ClinicDoctor.is_active == True,
+    ).first()
+    if not to_doc:
+        return {"status": "NOT_FOUND", "message": "Target active doctor not found"}
+
+    prev_status = apt.status
+    apt.doctor_id = to_doc.id
+    if getattr(to_doc, "branch_id", None):
+        apt.branch_id = to_doc.branch_id
+    if apt.status == "CALLED":
+        apt.status = "CHECKED_IN"
+    apt.updated_at = datetime.now(timezone.utc)
+    if reason:
+        apt.notes = f"{(apt.notes or '').strip()} [TRANSFERRED:{reason.strip()}]".strip()
+
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id="reception",
+            action="APPOINTMENT_TRANSFERRED",
+            resource_type="clinic_appointment",
+            resource_id=str(apt.id),
+            details={
+                "queue_token": apt.queue_token,
+                "previous_status": prev_status,
+                "new_status": apt.status,
+                "from_doctor_id": str(from_doc.id) if from_doc else None,
+                "from_doctor_name": from_doc.name if from_doc else None,
+                "to_doctor_id": str(to_doc.id),
+                "to_doctor_name": to_doc.name,
+                "reason": reason,
+            },
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "TRANSFERRED",
+        "appointment_id": str(apt.id),
+        "queue_token": apt.queue_token,
+        "from_doctor_name": from_doc.name if from_doc else None,
+        "to_doctor_id": str(to_doc.id),
+        "to_doctor_name": to_doc.name,
+        "new_status": apt.status,
     }
 
 

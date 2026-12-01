@@ -308,7 +308,10 @@ CREATE TABLE IF NOT EXISTS clinic_appointments (
 -- Migrations for existing database
 ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_on_break BOOLEAN DEFAULT FALSE;
 ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_reason VARCHAR(255);
+ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS walk_ins_paused BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_started_at TIMESTAMPTZ;
 
+ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS priority VARCHAR(16) NOT NULL DEFAULT 'NORMAL';
 ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent BOOLEAN DEFAULT FALSE;
 ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent_at TIMESTAMPTZ;
 ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_2h_sent BOOLEAN DEFAULT FALSE;
