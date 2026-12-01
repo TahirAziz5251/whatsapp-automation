@@ -137,6 +137,65 @@ export const clinicApi = {
     return fetchFromApi<any[]>(`/clinic/appointments${qs}`, { method: "GET" }, tenantId);
   },
 
+  getAppointmentsSchedule: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { date_str?: string; view?: "day" | "week"; branch_id?: string | null; doctor_id?: string | null; status?: string | null }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.date_str) q.set("date_str", params.date_str);
+    if (params?.view) q.set("view", params.view);
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.doctor_id) q.set("doctor_id", params.doctor_id);
+    if (params?.status) q.set("status", params.status);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/appointments/schedule${qs}`, { method: "GET" }, tenantId);
+  },
+
+  getScheduleSlots: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params: { doctor?: string; date_str?: string }
+  ) => {
+    const q = new URLSearchParams();
+    if (params.doctor) q.set("doctor", params.doctor);
+    if (params.date_str) q.set("date_str", params.date_str);
+    return fetchFromApi<any>(`/clinic/schedules/slots?${q.toString()}`, { method: "GET" }, tenantId);
+  },
+
+  bookDeskAppointment: (
+    data: {
+      patient_name: string;
+      patient_phone: string;
+      doctor_id: string;
+      appointment_date: string;
+      slot_time: string;
+      symptoms?: string;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) => fetchFromApi("/clinic/appointments/book", { method: "POST", body: JSON.stringify(data) }, tenantId),
+
+  rescheduleAppointment: (
+    appointmentId: string,
+    appointmentDate: string,
+    slotTime: string,
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi(
+      `/clinic/appointments/${appointmentId}/reschedule`,
+      { method: "POST", body: JSON.stringify({ appointment_date: appointmentDate, slot_time: slotTime }) },
+      tenantId
+    ),
+
+  cancelAppointment: (
+    appointmentId: string,
+    reason?: string,
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi(
+      `/clinic/appointments/${appointmentId}/cancel`,
+      { method: "POST", body: JSON.stringify({ reason: reason || "Cancelled at reception desk" }) },
+      tenantId
+    ),
+
   getLiveQueue: (tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi<any>("/clinic/queue/live", { method: "GET" }, tenantId),
 

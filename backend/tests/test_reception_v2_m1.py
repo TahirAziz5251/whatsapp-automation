@@ -292,3 +292,79 @@ def test_m3_queue_board_kb_grounding_stat_transfer_pause_and_page(client):
         )
         _cleanup_phone_records(ALPHA_TENANT_ID, normal_phone)
         _cleanup_phone_records(ALPHA_TENANT_ID, stat_phone)
+
+
+def test_m4_appointments_schedule_book_reschedule_and_cancel(client):
+    from datetime import date, timedelta
+    test_phone = "923009998855"
+    _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)
+    try:
+        # Pick next weekday (Monday-Friday) so Dr. Tariq's schedule has open DB slots
+        target_d = date.today() + timedelta(days=1)
+        while target_d.weekday() > 4:
+            target_d += timedelta(days=1)
+        target_iso = target_d.isoformat()
+
+        docs = client.get("/api/v1/clinic/doctors", headers={"X-Tenant-ID": ALPHA_TENANT_ID}).json()
+        doc_id = docs[0]["id"]
+
+        slots_res = client.get(
+            "/api/v1/clinic/schedules/slots",
+            params={"doctor": doc_id, "date_str": target_iso},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert slots_res.status_code == 200
+        s_data = slots_res.json()
+        open_slots = s_data["doctors"][0]["open_slots"]
+        assert len(open_slots) >= 2
+
+        # 1. Book slot[0] from Reception Desk
+        book_res = client.post(
+            "/api/v1/clinic/appointments/book",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_name": "M4 Desk Patient",
+                "patient_phone": test_phone,
+                "doctor_id": doc_id,
+                "appointment_date": target_iso,
+                "slot_time": open_slots[0],
+                "symptoms": "Chest tightness and ECG check",
+            },
+        )
+        assert book_res.status_code == 200
+        apt_id = book_res.json()["appointment_id"]
+
+        # 2. Verify Schedule Grid (Day & Week) returns real DB + KB data
+        sched_res = client.get(
+            "/api/v1/clinic/appointments/schedule",
+            params={"date_str": target_iso, "view": "day"},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert sched_res.status_code == 200
+        sched = sched_res.json()
+        matched = next(a for a in sched["appointments"] if a["id"] == apt_id)
+        assert matched["booking_source"] == "Front Desk Scheduled"
+        assert matched["customer_phone"] == test_phone
+        assert len(matched["kb_prep_hints"]) >= 1
+        assert len(matched["audit_history"]) >= 1
+        assert len(sched["time_grid"]) >= 1
+
+        # 3. Reschedule to slot[1] and then Cancel cleanly
+        resched = client.post(
+            f"/api/v1/clinic/appointments/{apt_id}/reschedule",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"appointment_date": target_iso, "slot_time": open_slots[1]},
+        )
+        assert resched.status_code == 200
+        assert resched.json()["status"] == "RESCHEDULED"
+        assert resched.json()["slot_time"] == open_slots[1]
+
+        cancel_res = client.post(
+            f"/api/v1/clinic/appointments/{apt_id}/cancel",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"reason": "M4 test verification"},
+        )
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == "CANCELLED"
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)

@@ -11,7 +11,11 @@ async def lifespan(app: FastAPI):
     # Bootstrap and verify database schema, tables, and seeds on startup
     bootstrap_database()
     worker_task = None
-    if getattr(settings, "ENABLE_OUTBOX_DISPATCHER", True):
+    is_local_unbridged = (
+        getattr(settings, "POSTGRES_SERVER", "") in ("localhost", "127.0.0.1")
+        and "evolution-go" in getattr(settings, "EVOLUTION_API_URL", "")
+    )
+    if getattr(settings, "ENABLE_OUTBOX_DISPATCHER", True) and not is_local_unbridged:
         from app.workers.outbox_dispatcher import run_outbox_and_reminder_loop
         worker_task = asyncio.create_task(run_outbox_and_reminder_loop())
     try:

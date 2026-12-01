@@ -32,6 +32,11 @@ from app.services.clinic_service import (
     toggle_walk_ins_db,
     page_doctor_db,
     transfer_appointment_doctor_db,
+    get_doctor_schedule_db,
+    cancel_appointment_db,
+    reschedule_appointment_db,
+    get_appointments_schedule_db,
+    book_desk_appointment_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -68,6 +73,14 @@ class PageDoctorRequest(BaseModel):
 class TransferDoctorRequest(BaseModel):
     target_doctor_id: str = Field(...)
     reason: Optional[str] = None
+
+class DeskBookRequest(BaseModel):
+    patient_name: str = Field(..., min_length=2)
+    patient_phone: str = Field(..., min_length=10)
+    doctor_id: str = Field(...)
+    appointment_date: str = Field(..., description="YYYY-MM-DD")
+    slot_time: str = Field(..., description="e.g. 10:30 AM")
+    symptoms: Optional[str] = "General Consultation"
 
 class ConsultationActionRequest(BaseModel):
     appointment_id: str = Field(...)
@@ -156,6 +169,126 @@ def list_doctors(
         }
         for d in doctors
     ]
+
+@router.get("/appointments/schedule")
+def get_appointments_schedule(
+    date_str: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    view: str = Query("day", description="day or week"),
+    branch_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Schedule Grid: Day/Week/List view backed by PostgreSQL schedules & KB."""
+    return get_appointments_schedule_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        date_str=date_str,
+        view=view,
+        branch_id=branch_id,
+        doctor_id=doctor_id,
+        status_filter=status_filter,
+    )
+
+@router.get("/schedules/slots")
+def get_open_schedule_slots(
+    doctor: Optional[str] = Query(None, description="Doctor ID, name, or specialty"),
+    date_str: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Returns genuinely open future time slots for a doctor & date from PostgreSQL schedules."""
+    return get_doctor_schedule_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        doctor_name_or_specialty=doctor,
+        date_str=date_str,
+    )
+
+@router.post("/appointments/book")
+async def desk_book_appointment(
+    payload: DeskBookRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Desk: Books a scheduled appointment slot with conflict checks and broadcasts SSE."""
+    result = book_desk_appointment_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        patient_name=payload.patient_name,
+        patient_phone=payload.patient_phone,
+        doctor_id=payload.doctor_id,
+        appointment_date=payload.appointment_date,
+        slot_time=payload.slot_time,
+        symptoms=payload.symptoms,
+    )
+    if result.get("status") != "CONFIRMED":
+        raise HTTPException(status_code=400, detail=result.get("message") or "Unable to book slot")
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="BOOKING_CREATED",
+        data=result,
+    )
+    return result
+
+@router.post("/appointments/{appointment_id}/reschedule")
+async def desk_reschedule_appointment(
+    appointment_id: str,
+    payload: TicketRescheduleRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Desk: Reschedules an appointment slot and broadcasts QUEUE_UPDATED via SSE."""
+    result = reschedule_appointment_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        appointment_identifier=appointment_id,
+        new_date_str=payload.appointment_date,
+        new_slot_str=payload.slot_time,
+        enforce_checks=False,
+        confirmed=True,
+    )
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    if result.get("status") in ("ERROR", "INVALID_INPUT", "SLOT_CONFLICT"):
+        raise HTTPException(status_code=400, detail=result.get("message"))
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result,
+    )
+    return result
+
+@router.post("/appointments/{appointment_id}/cancel")
+async def desk_cancel_appointment(
+    appointment_id: str,
+    payload: Optional[TicketCancelRequest] = None,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Reception Desk: Cancels an appointment with reason and broadcasts QUEUE_UPDATED via SSE."""
+    result = cancel_appointment_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        appointment_identifier=appointment_id,
+        reason=(payload.reason if payload else None) or "Cancelled at reception desk",
+        enforce_checks=False,
+        confirmed=True,
+    )
+    if result.get("status") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    if result.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=result.get("message"))
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="QUEUE_UPDATED",
+        data=result,
+    )
+    return result
 
 @router.get("/appointments")
 def list_appointments(

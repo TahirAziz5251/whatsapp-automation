@@ -219,11 +219,14 @@ class EvolutionGoAdapter(BaseChannelAdapter):
                             self._cached_instance_token = inst.get("token")
                             logger.info(f"Resolved token for Evolution instance '{self.instance_name}'")
                             return self._cached_instance_token
-                    # If only 1 instance exists in Evolution GO, use its token
-                    if len(instances) == 1 and instances[0].get("token"):
+                    # Only auto-select a lone instance when instance_name is unset (never hijack another channel's session)
+                    if not self.instance_name and len(instances) == 1 and instances[0].get("token"):
                         self._cached_instance_token = instances[0].get("token")
                         logger.info(f"Using single active instance token from '{instances[0].get('name')}'")
                         return self._cached_instance_token
+                    logger.warning(
+                        f"Evolution instance '{self.instance_name}' not found on {self.api_url}; refusing cross-instance token fallback."
+                    )
         except Exception as e:
             logger.warning(f"Failed to query instance token from {self.api_url}/instance/all: {e}")
 
