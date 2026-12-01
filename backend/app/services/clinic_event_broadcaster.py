@@ -52,14 +52,24 @@ class ClinicEventBroadcaster:
         for q in dead_queues:
             self.unsubscribe(tenant_id, q)
 
-    async def event_generator(self, tenant_id: str) -> AsyncGenerator[str, None]:
-        """Async generator yielding Server-Sent Events formatted strings."""
+    async def event_generator(
+        self,
+        tenant_id: str,
+        keepalive_interval: float = 20.0,
+    ) -> AsyncGenerator[str, None]:
+        """Async generator yielding Server-Sent Events formatted strings with periodic keepalive."""
         q = self.subscribe(tenant_id)
         try:
             # Send initial ping event
             yield f"event: CONNECTED\ndata: {json.dumps({'status': 'CONNECTED', 'tenant_id': tenant_id})}\n\n"
             while True:
-                msg = await q.get()
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=keepalive_interval)
+                except asyncio.TimeoutError:
+                    # Standard SSE comment heartbeat keeps reverse proxies from closing idle streams
+                    yield ": keepalive\n\n"
+                    continue
+
                 event_name = msg.get("event", "message")
                 payload = json.dumps(msg.get("data", {}))
                 yield f"event: {event_name}\ndata: {payload}\n\n"

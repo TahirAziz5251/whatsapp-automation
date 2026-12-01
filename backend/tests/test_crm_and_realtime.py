@@ -425,3 +425,24 @@ def test_realtime_clinic_broadcaster():
             broadcaster.unsubscribe(CLINIC_TENANT_ID, queue)
 
     asyncio.run(_run())
+
+
+def test_realtime_clinic_sse_keepalive_and_event_delivery():
+    """Verifies SSE generator emits CONNECTED, keepalive heartbeats on idle, and broadcast events."""
+    async def _run():
+        gen = broadcaster.event_generator(CLINIC_TENANT_ID, keepalive_interval=0.05)
+        try:
+            first_frame = await gen.__anext__()
+            assert first_frame.startswith("event: CONNECTED\n")
+
+            keepalive_frame = await gen.__anext__()
+            assert keepalive_frame == ": keepalive\n\n"
+
+            await broadcaster.broadcast(CLINIC_TENANT_ID, "QUEUE_UPDATED", {"ticket_number": "A-001"})
+            event_frame = await gen.__anext__()
+            assert event_frame.startswith("event: QUEUE_UPDATED\n")
+            assert '"A-001"' in event_frame
+        finally:
+            await gen.aclose()
+
+    asyncio.run(_run())

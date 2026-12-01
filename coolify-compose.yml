@@ -64,7 +64,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8001}:8000"
     environment:
       POSTGRES_SERVER: postgres
       POSTGRES_PORT: 5432
@@ -77,6 +77,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       EVOLUTION_API_URL: http://evolution-go:4000
       EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-bizflow_evolution_api_key_2026}
+      ENABLE_OUTBOX_DISPATCHER: ${ENABLE_OUTBOX_DISPATCHER:-true}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
       interval: 15s
@@ -101,7 +102,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://192.168.1.31:8000/api/v1}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://192.168.1.31:8001/api/v1}
       NEXT_PUBLIC_TENANT_ID: ${NEXT_PUBLIC_TENANT_ID:-11111111-1111-1111-1111-111111111111}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/"]
