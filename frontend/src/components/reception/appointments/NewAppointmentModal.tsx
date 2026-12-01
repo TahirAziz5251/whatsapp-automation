@@ -11,6 +11,9 @@ export default function NewAppointmentModal({
   defaultDoctorId,
   defaultDate,
   defaultSlot,
+  defaultPatientName,
+  defaultPatientPhone,
+  defaultSymptoms,
   arrivalMinutes = 15,
   submitting,
   onClose,
@@ -22,6 +25,9 @@ export default function NewAppointmentModal({
   defaultDoctorId?: string;
   defaultDate: string;
   defaultSlot?: string;
+  defaultPatientName?: string;
+  defaultPatientPhone?: string;
+  defaultSymptoms?: string;
   arrivalMinutes?: number;
   submitting: boolean;
   onClose: () => void;
@@ -50,8 +56,11 @@ export default function NewAppointmentModal({
       setDateStr(defaultDate);
       setDoctorId(defaultDoctorId || doctors[0]?.id || "");
       setSlotTime(defaultSlot || "");
+      if (defaultPatientName !== undefined) setPatientName(defaultPatientName);
+      if (defaultPatientPhone !== undefined) setPatientPhone(defaultPatientPhone);
+      if (defaultSymptoms !== undefined) setSymptoms(defaultSymptoms);
     }
-  }, [open, defaultDate, defaultDoctorId, defaultSlot, doctors]);
+  }, [open, defaultDate, defaultDoctorId, defaultSlot, defaultPatientName, defaultPatientPhone, defaultSymptoms, doctors]);
 
   useEffect(() => {
     if (!open || !doctorId || !dateStr) return;

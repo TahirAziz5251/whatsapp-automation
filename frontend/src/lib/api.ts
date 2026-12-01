@@ -77,6 +77,7 @@ export interface ClinicContextResponse {
     status: string;
   };
   staff_user: {
+    id?: string;
     full_name: string;
     role: string;
   };
@@ -346,14 +347,112 @@ export const crmApi = {
   getAuditEvents: (tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi<any[]>("/crm/audit-events", { method: "GET" }, tenantId),
 
-  getConversations: (tenantId: string = DEFAULT_TENANT_ID, aiPaused?: boolean) => {
-    const qs = aiPaused !== undefined ? `?ai_paused=${String(aiPaused)}` : "";
+  getConversations: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    options?: boolean | {
+      ai_paused?: boolean;
+      filter_mode?: string;
+      branch_id?: string;
+      staff_user_id?: string;
+      search?: string;
+    }
+  ) => {
+    const params = new URLSearchParams();
+    if (typeof options === "boolean") {
+      params.set("ai_paused", String(options));
+    } else if (options) {
+      if (options.ai_paused !== undefined) params.set("ai_paused", String(options.ai_paused));
+      if (options.filter_mode) params.set("filter_mode", options.filter_mode);
+      if (options.branch_id) params.set("branch_id", options.branch_id);
+      if (options.staff_user_id) params.set("staff_user_id", options.staff_user_id);
+      if (options.search) params.set("search", options.search);
+    }
+    const qs = params.toString() ? `?${params.toString()}` : "";
     return fetchFromApi<any[]>(`/crm/conversations${qs}`, { method: "GET" }, tenantId);
   },
 
-  pauseAi: (conversationId: string, tenantId: string = DEFAULT_TENANT_ID) =>
-    fetchFromApi(`/crm/conversations/${conversationId}/pause-ai`, { method: "POST" }, tenantId),
+  getThread: (conversationId: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi<any>(`/crm/conversations/${conversationId}`, { method: "GET" }, tenantId),
 
-  resumeAi: (conversationId: string, tenantId: string = DEFAULT_TENANT_ID) =>
-    fetchFromApi(`/crm/conversations/${conversationId}/resume-ai`, { method: "POST" }, tenantId),
+  pauseAi: (conversationId: string, tenantId: string = DEFAULT_TENANT_ID, staffUserId?: string) => {
+    const qs = staffUserId ? `?staff_user_id=${encodeURIComponent(staffUserId)}` : "";
+    return fetchFromApi(`/crm/conversations/${conversationId}/pause-ai${qs}`, { method: "POST" }, tenantId);
+  },
+
+  resumeAi: (conversationId: string, tenantId: string = DEFAULT_TENANT_ID, staffUserId?: string) => {
+    const qs = staffUserId ? `?staff_user_id=${encodeURIComponent(staffUserId)}` : "";
+    return fetchFromApi(`/crm/conversations/${conversationId}/resume-ai${qs}`, { method: "POST" }, tenantId);
+  },
+
+  sendMessage: (
+    conversationId: string,
+    message: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/crm/conversations/${conversationId}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify({ message, staff_user_id: staffUserId }),
+      },
+      tenantId
+    ),
+
+  assignConversation: (
+    conversationId: string,
+    assigneeUserId: string | null,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/crm/conversations/${conversationId}/assign`,
+      {
+        method: "POST",
+        body: JSON.stringify({ assignee_user_id: assigneeUserId, staff_user_id: staffUserId }),
+      },
+      tenantId
+    ),
+
+  updateContact: (
+    contactId: string,
+    payload: {
+      full_name?: string;
+      email?: string;
+      tags?: string[];
+      metadata?: Record<string, any>;
+      internal_note?: string;
+      staff_user_id?: string;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      `/crm/contacts/${contactId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+      tenantId
+    ),
+
+  getStaff: (tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi<Array<{ user_id: string; full_name: string; email: string; role: string }>>(
+      "/crm/staff",
+      { method: "GET" },
+      tenantId
+    ),
+
+  getQuickReplies: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { branch_id?: string; doctor_id?: string }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.branch_id) qs.set("branch_id", params.branch_id);
+    if (params?.doctor_id) qs.set("doctor_id", params.doctor_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return fetchFromApi<{
+      templates: Array<{ id: string; label: string; text: string; source: string }>;
+      kb_sources: Array<{ id: number; title: string; doc_type: string; version: string }>;
+    }>(`/crm/quick-replies${suffix}`, { method: "GET" }, tenantId);
+  },
 };

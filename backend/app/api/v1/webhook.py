@@ -58,6 +58,22 @@ async def evolution_whatsapp_webhook(request: Request, db: Session = Depends(get
         logger.info(f"Webhook discarded or skipped: status={result.get('status')}, reason={result.get('reason')}")
         return result
 
+    if result.get("ai_paused"):
+        try:
+            from app.services.clinic_event_broadcaster import broadcaster
+            await broadcaster.broadcast(
+                tenant_id=str(result.get("tenant_id")),
+                event_type="INBOX_UPDATED",
+                data={
+                    "conversation_id": str(result.get("conversation_id")),
+                    "customer_phone": result.get("customer_phone"),
+                    "ai_paused": True,
+                    "reason": "customer_inbound_paused",
+                },
+            )
+        except Exception as b_err:
+            logger.debug(f"Optional INBOX_UPDATED SSE skipped: {b_err}")
+
     if not result.get("ai_paused"):
         user_text = result.get("text", "")
         customer_phone = result.get("customer_phone", "")
@@ -310,6 +326,16 @@ async def evolution_whatsapp_webhook(request: Request, db: Session = Depends(get
             # Emit real-time SSE updates & native WhatsApp location pin after committed actions
             from app.services.clinic_event_broadcaster import broadcaster
             from app.adapters.evolution import parse_lat_lng_from_map_url
+            await broadcaster.broadcast(
+                tenant_id=str(tenant_id),
+                event_type="INBOX_UPDATED",
+                data={
+                    "conversation_id": str(conversation_id),
+                    "customer_phone": customer_phone,
+                    "ai_paused": False,
+                    "reason": "whatsapp_turn_completed",
+                },
+            )
             for exec_item in ai_turn.get("tools_executed", []):
                 t_name = exec_item.get("tool")
                 t_res = exec_item.get("result") or {}

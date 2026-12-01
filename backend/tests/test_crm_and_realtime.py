@@ -446,3 +446,174 @@ def test_realtime_clinic_sse_keepalive_and_event_delivery():
             await gen.aclose()
 
     asyncio.run(_run())
+
+
+# ------------------------------------------------------------------------------
+# 9. MILESTONE 5B: WHATSAPP INBOX FILTERS, QUICK REPLIES, ASSIGN & INTERNAL NOTES
+# ------------------------------------------------------------------------------
+def test_m5b_inbox_filters_quick_replies_assign_and_internal_notes(client):
+    """Tests M5B /crm/conversations filters, /crm/quick-replies KB sources, /crm/staff, assign, and JSONB internal notes."""
+    db = SessionLocal()
+    test_phone = "+923009955441"
+    contact_id = None
+    conv_id = None
+    temp_user_id = None
+    try:
+        db.execute(text(f"SET app.current_tenant_id = '{CLINIC_TENANT_ID}'"))
+        from app.models.user import PlatformUser, TenantMembership
+        conn = db.query(ChannelConnection).filter(
+            ChannelConnection.tenant_id == uuid.UUID(CLINIC_TENANT_ID)
+        ).first()
+        assert conn is not None
+
+        contact = db.query(PlatformContact).filter(
+            PlatformContact.tenant_id == uuid.UUID(CLINIC_TENANT_ID),
+            PlatformContact.customer_phone == test_phone,
+        ).first()
+        if not contact:
+            contact = PlatformContact(
+                tenant_id=uuid.UUID(CLINIC_TENANT_ID),
+                customer_phone=test_phone,
+                full_name="M5B Test Patient",
+                tags=["M5B"],
+                metadata_={},
+            )
+            db.add(contact)
+            db.flush()
+        contact_id = contact.id
+
+        conv = TenantConversation(
+            tenant_id=uuid.UUID(CLINIC_TENANT_ID),
+            contact_id=contact.id,
+            channel_connection_id=conn.id,
+            session_key=f"m5b-test-{uuid.uuid4()}",
+            status="PAUSED_FOR_HUMAN",
+            ai_paused=True,
+        )
+        db.add(conv)
+        db.flush()
+        conv_id = conv.id
+
+        db.add(
+            TenantMessage(
+                tenant_id=uuid.UUID(CLINIC_TENANT_ID),
+                conversation_id=conv.id,
+                sender_type="CUSTOMER",
+                message_type="text",
+                content="Hello, I need help at reception",
+                delivery_status="DELIVERED",
+            )
+        )
+        db.add(
+            TenantMessage(
+                tenant_id=uuid.UUID(CLINIC_TENANT_ID),
+                conversation_id=conv.id,
+                sender_type="CUSTOMER",
+                message_type="text",
+                content="Please reply when free",
+                delivery_status="DELIVERED",
+            )
+        )
+        db.commit()
+
+        # 1. filter_mode=human & unassigned + real trailing customer count = 2
+        res_human = client.get(
+            "/api/v1/crm/conversations?filter_mode=human",
+            headers={"X-Tenant-ID": CLINIC_TENANT_ID},
+        )
+        assert res_human.status_code == 200
+        match_human = next((c for c in res_human.json() if c["id"] == str(conv_id)), None)
+        assert match_human is not None
+        assert match_human["pending_customer_count"] == 2
+        assert match_human["contact"]["masked_phone"].endswith("5441")
+
+        # 2. Staff listing + assign + filter_mode=mine
+        res_staff = client.get("/api/v1/crm/staff", headers={"X-Tenant-ID": CLINIC_TENANT_ID})
+        assert res_staff.status_code == 200
+        staff_list = res_staff.json()
+        if not staff_list:
+            temp_user = PlatformUser(
+                email=f"m5b-staff-{uuid.uuid4().hex[:6]}@clinic.local",
+                password_hash="test-hash",
+                full_name="M5B Receptionist",
+                is_active=True,
+            )
+            db.add(temp_user)
+            db.flush()
+            temp_user_id = temp_user.id
+            db.add(
+                TenantMembership(
+                    tenant_id=uuid.UUID(CLINIC_TENANT_ID),
+                    user_id=temp_user.id,
+                    role="STAFF",
+                    is_active=True,
+                )
+            )
+            db.commit()
+            res_staff = client.get("/api/v1/crm/staff", headers={"X-Tenant-ID": CLINIC_TENANT_ID})
+            assert res_staff.status_code == 200
+            staff_list = res_staff.json()
+        assert len(staff_list) >= 1
+        assignee_id = staff_list[0]["user_id"]
+
+        res_assign = client.post(
+            f"/api/v1/crm/conversations/{conv_id}/assign",
+            headers={"X-Tenant-ID": CLINIC_TENANT_ID},
+            json={"assignee_user_id": assignee_id, "staff_user_id": assignee_id},
+        )
+        assert res_assign.status_code == 200
+        assert res_assign.json()["assigned_user_id"] == assignee_id
+
+        res_mine = client.get(
+            f"/api/v1/crm/conversations?filter_mode=mine&staff_user_id={assignee_id}",
+            headers={"X-Tenant-ID": CLINIC_TENANT_ID},
+        )
+        assert res_mine.status_code == 200
+        assert any(c["id"] == str(conv_id) for c in res_mine.json())
+
+        # 3. Quick replies sourced from tenant DB + KB
+        res_qr = client.get("/api/v1/crm/quick-replies", headers={"X-Tenant-ID": CLINIC_TENANT_ID})
+        assert res_qr.status_code == 200
+        qr_data = res_qr.json()
+        assert len(qr_data["templates"]) >= 2
+        assert isinstance(qr_data["kb_sources"], list)
+
+        # 4. Internal non-clinical note persistence (JSONB flag_modified fix)
+        note_text = f"Patient prefers Urdu callback #{uuid.uuid4().hex[:6]}"
+        res_note = client.patch(
+            f"/api/v1/crm/contacts/{contact_id}",
+            headers={"X-Tenant-ID": CLINIC_TENANT_ID},
+            json={"internal_note": note_text, "staff_user_id": assignee_id},
+        )
+        assert res_note.status_code == 200
+        assert any(n["text"] == note_text for n in res_note.json()["internal_notes"])
+
+        # Confirm persisted in fresh GET thread & 24h window open
+        res_thread = client.get(
+            f"/api/v1/crm/conversations/{conv_id}",
+            headers={"X-Tenant-ID": CLINIC_TENANT_ID},
+        )
+        assert res_thread.status_code == 200
+        thread = res_thread.json()
+        assert thread["window_24h"]["window_open"] is True
+        assert thread["window_24h"]["seconds_remaining"] > 0
+        assert any(n["text"] == note_text for n in thread["patient_context"]["internal_notes"])
+    finally:
+        # Clean up temporary test artifacts cleanly
+        try:
+            db.execute(text(f"SET app.current_tenant_id = '{CLINIC_TENANT_ID}'"))
+            if conv_id:
+                db.query(TenantMessage).filter(TenantMessage.conversation_id == conv_id).delete()
+                db.query(TenantConversation).filter(TenantConversation.id == conv_id).delete()
+            if contact_id:
+                db.query(PlatformContact).filter(PlatformContact.id == contact_id).delete()
+            if temp_user_id:
+                db.query(TenantMembership).filter(
+                    TenantMembership.tenant_id == uuid.UUID(CLINIC_TENANT_ID),
+                    TenantMembership.user_id == temp_user_id,
+                ).delete()
+                db.query(PlatformUser).filter(PlatformUser.id == temp_user_id).delete()
+            db.commit()
+        except Exception:
+            db.rollback()
+        db.close()

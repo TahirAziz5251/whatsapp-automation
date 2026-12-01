@@ -56,6 +56,7 @@ export function useClinicSSE(
       "DELAY_BROADCASTED",
       "DOCTOR_BREAK_TOGGLED",
       "DOCTOR_PAGED",
+      "INBOX_UPDATED",
       "FOLLOW_UP_TASK_ASSIGNED",
       "QUEUE_UPDATED",
       "BRANCH_UPDATED",

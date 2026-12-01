@@ -2803,7 +2803,7 @@ def get_clinic_context_db(
         )
         if member_row:
             mem, usr = member_row
-            staff_user = {"full_name": usr.full_name, "role": mem.role}
+            staff_user = {"id": str(usr.id), "full_name": usr.full_name, "role": mem.role}
     except Exception:
         pass
 
