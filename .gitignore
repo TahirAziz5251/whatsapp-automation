@@ -26,6 +26,9 @@ __pycache__/
 .pytest_cache/
 *.dump
 
+# Compiled binaries
+evolution-go/evolution-go
+
 # Commit examples only after replacing credentials with placeholders.
 !.env.example
 !*.env.example
