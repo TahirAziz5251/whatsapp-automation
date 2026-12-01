@@ -4169,17 +4169,34 @@ def book_desk_appointment_db(
     db: Session,
     tenant_id: str,
     patient_name: str,
-    patient_phone: str,
+    patient_phone: Optional[str],
     doctor_id: str,
     appointment_date: str,
     slot_time: str,
     symptoms: Optional[str] = None,
+    contact_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Reception Desk Booking: books an open DB schedule slot, tags [SOURCE:DESK], and audits."""
+    resolved_phone = (patient_phone or "").strip()
+    if contact_id and (not resolved_phone or "*" in resolved_phone):
+        try:
+            c_row = db.query(PlatformContact).filter(
+                PlatformContact.tenant_id == uuid.UUID(str(tenant_id)),
+                PlatformContact.id == uuid.UUID(str(contact_id)),
+            ).first()
+            if c_row and c_row.customer_phone:
+                resolved_phone = c_row.customer_phone
+                if not patient_name.strip():
+                    patient_name = c_row.full_name or c_row.push_name or "Patient"
+        except ValueError:
+            pass
+    if len(_normalize_phone_digits(resolved_phone)) < 7:
+        return {"status": "ERROR", "message": "Valid patient phone number (or existing patient record) is required."}
+
     res = book_appointment_db(
         db=db,
         tenant_id=tenant_id,
-        patient_phone=patient_phone,
+        patient_phone=resolved_phone,
         patient_name=patient_name,
         doctor_name_or_id=doctor_id,
         appointment_date_str=appointment_date,
@@ -4403,3 +4420,699 @@ def get_walk_in_preview_db(
             "active_documents_count": len(kb_docs),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# MILESTONE 6: PATIENTS DIRECTORY & FRONT-DESK PROFILE DRAWER
+# ---------------------------------------------------------------------------
+
+def _patient_short_code(contact: PlatformContact) -> str:
+    meta = contact.metadata_ if isinstance(contact.metadata_, dict) else {}
+    if meta.get("patient_code"):
+        return str(meta["patient_code"])
+    return f"P-{str(contact.id).split('-')[0][:6].upper()}"
+
+
+def _derive_patient_consent_status(
+    meta: Dict[str, Any],
+    cust_msg_count: int,
+    first_cust_at: Optional[datetime],
+    outbound_count: int,
+    updated_at: Optional[datetime],
+) -> Dict[str, str]:
+    explicit = str(meta.get("whatsapp_consent") or "").strip().upper()
+    explicit_at = meta.get("whatsapp_consent_at")
+    dt_label = ""
+    if explicit_at:
+        try:
+            dt_label = datetime.fromisoformat(str(explicit_at).replace("Z", "+00:00")).strftime("%d %b")
+        except Exception:
+            dt_label = ""
+
+    if explicit == "OPTED_OUT":
+        if not dt_label and updated_at:
+            dt_label = updated_at.strftime("%d %b")
+        return {
+            "code": "OPTED_OUT",
+            "label": "Opted out",
+            "detail": f"Declined on {dt_label}" if dt_label else "Opted out at desk",
+        }
+    if explicit == "OPTED_IN" or cust_msg_count > 0:
+        if not dt_label and first_cust_at:
+            dt_label = first_cust_at.strftime("%d %b")
+        return {
+            "code": "OPTED_IN",
+            "label": "Opted in",
+            "detail": f"Opted in on {dt_label}" if dt_label else "WhatsApp opted in",
+        }
+    if explicit == "NO_REPLY" or outbound_count > 0:
+        return {
+            "code": "NO_REPLY",
+            "label": "No reply",
+            "detail": "Awaiting WhatsApp confirmation",
+        }
+    return {
+        "code": "NEW",
+        "label": "New",
+        "detail": "Pending first WhatsApp visit / reply",
+    }
+
+
+def list_patients_directory_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    filter_mode: str = "all",
+    search: Optional[str] = None,
+    limit: int = 120,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """
+    Returns DB-backed front-desk patient directory rows and drawer profiles:
+    - Real masked phone (full phone is only returned via audited reveal_patient_phone_db)
+    - Real consent state (Opted in / No reply / Opted out / New)
+    - Real duplicate detection on normalized last-10 digits or identical patient name
+    - Real visit dates & statuses ONLY (strictly zero clinical doctor notes or diagnosis)
+    """
+    from sqlalchemy.orm.attributes import flag_modified  # noqa: F401
+    from app.models.communication import TenantConversation, TenantMessage, TenantOutboxMessage
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+
+    branch_uuid = None
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            branch_uuid = uuid.UUID(str(branch_id))
+        except ValueError:
+            b_match = (
+                db.query(ClinicBranch)
+                .filter(
+                    ClinicBranch.tenant_id == tenant_uuid,
+                    (ClinicBranch.slug == branch_id) | (ClinicBranch.code == str(branch_id).upper()),
+                )
+                .first()
+            )
+            if b_match:
+                branch_uuid = b_match.id
+
+    contacts = (
+        db.query(PlatformContact)
+        .filter(PlatformContact.tenant_id == tenant_uuid)
+        .order_by(PlatformContact.updated_at.desc(), PlatformContact.created_at.desc())
+        .all()
+    )
+
+    doc_map = {
+        str(d.id): d
+        for d in db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid).all()
+    }
+    appts_query = db.query(ClinicAppointment).filter(ClinicAppointment.tenant_id == tenant_uuid)
+    all_appts = appts_query.order_by(
+        ClinicAppointment.appointment_date.desc(), ClinicAppointment.slot_time.desc()
+    ).all()
+
+    appts_by_contact: Dict[str, List[ClinicAppointment]] = {}
+    for a in all_appts:
+        appts_by_contact.setdefault(str(a.contact_id), []).append(a)
+
+    convs = db.query(TenantConversation).filter(TenantConversation.tenant_id == tenant_uuid).all()
+    conv_by_contact: Dict[str, TenantConversation] = {}
+    for cv in convs:
+        cid = str(cv.contact_id)
+        if cid not in conv_by_contact or (
+            cv.last_message_at and (not conv_by_contact[cid].last_message_at or cv.last_message_at > conv_by_contact[cid].last_message_at)
+        ):
+            conv_by_contact[cid] = cv
+
+    # Aggregate inbound customer replies by conversation_id
+    cust_msgs = (
+        db.query(TenantMessage.conversation_id, TenantMessage.created_at)
+        .filter(
+            TenantMessage.tenant_id == tenant_uuid,
+            TenantMessage.sender_type == "CUSTOMER",
+        )
+        .order_by(TenantMessage.created_at.asc())
+        .all()
+    )
+    cust_msg_stats_by_conv: Dict[str, Dict[str, Any]] = {}
+    for m_conv_id, m_created in cust_msgs:
+        k = str(m_conv_id)
+        entry = cust_msg_stats_by_conv.setdefault(k, {"count": 0, "first_at": m_created})
+        entry["count"] += 1
+
+    outbound_rows = (
+        db.query(TenantOutboxMessage.recipient_phone)
+        .filter(TenantOutboxMessage.tenant_id == tenant_uuid)
+        .all()
+    )
+    outbound_phone_suffixes: Dict[str, int] = {}
+    for (r_phone,) in outbound_rows:
+        d = _normalize_phone_digits(r_phone)
+        if len(d) >= 7:
+            suf = d[-10:]
+            outbound_phone_suffixes[suf] = outbound_phone_suffixes.get(suf, 0) + 1
+
+    # Detect duplicate records by last-10 digits or identical non-generic name
+    phone_groups: Dict[str, List[str]] = {}
+    name_groups: Dict[str, List[str]] = {}
+    generic_names = {"patient", "unknown", "walk-in patient", "whatsapp user"}
+    for c in contacts:
+        cid = str(c.id)
+        digits = _normalize_phone_digits(c.customer_phone)
+        if len(digits) >= 7:
+            phone_groups.setdefault(digits[-10:], []).append(cid)
+        nm = (c.full_name or c.push_name or "").strip().lower()
+        if len(nm) >= 3 and nm not in generic_names:
+            name_groups.setdefault(nm, []).append(cid)
+
+    records: List[Dict[str, Any]] = []
+    counts = {"all": 0, "today": 0, "upcoming": 0, "no_consent": 0, "duplicates": 0}
+    search_norm = (search or "").strip().lower()
+
+    for c in contacts:
+        cid = str(c.id)
+        c_appts = appts_by_contact.get(cid, [])
+        if branch_uuid is not None:
+            branch_match = any(str(a.branch_id or branch_uuid) == str(branch_uuid) for a in c_appts)
+            cv_match = cid in conv_by_contact and str(conv_by_contact[cid].branch_id or branch_uuid) == str(branch_uuid)
+            if not (branch_match or cv_match or not c_appts):
+                continue
+
+        meta = c.metadata_ if isinstance(c.metadata_, dict) else {}
+        display_name = (c.full_name or c.push_name or "WhatsApp Patient").strip()
+        patient_code = _patient_short_code(c)
+        digits = _normalize_phone_digits(c.customer_phone)
+        masked_phone = _mask_phone_display(c.customer_phone) if len(digits) >= 7 else "Not recorded"
+
+        conv = conv_by_contact.get(cid)
+        msg_stat = cust_msg_stats_by_conv.get(str(conv.id)) if conv else None
+        out_cnt = outbound_phone_suffixes.get(digits[-10:], 0) if len(digits) >= 7 else 0
+        consent = _derive_patient_consent_status(
+            meta=meta,
+            cust_msg_count=msg_stat["count"] if msg_stat else 0,
+            first_cust_at=msg_stat["first_at"] if msg_stat else None,
+            outbound_count=out_cnt,
+            updated_at=c.updated_at,
+        )
+
+        # Upcoming & past visits (strictly non-clinical: dates, doctor name, status only)
+        upcoming_appts = sorted(
+            [
+                a
+                for a in c_appts
+                if a.appointment_date >= today
+                and a.status in ("BOOKED", "CONFIRMED", "CHECKED_IN", "CALLED", "IN_CONSULTATION")
+            ],
+            key=lambda x: (x.appointment_date, x.slot_time),
+        )
+        next_appt_obj = upcoming_appts[0] if upcoming_appts else None
+        next_doc = doc_map.get(str(next_appt_obj.doctor_id)) if next_appt_obj else None
+
+        past_appts = [
+            a
+            for a in c_appts
+            if a.status in ("COMPLETED", "NO_SHOW", "CANCELLED") or a.appointment_date < today
+        ]
+        completed_appts = [a for a in c_appts if a.status == "COMPLETED"]
+        last_appt_obj = completed_appts[0] if completed_appts else (past_appts[0] if past_appts else None)
+        last_doc = doc_map.get(str(last_appt_obj.doctor_id)) if last_appt_obj else None
+
+        has_today = any(a.appointment_date == today and a.status != "CANCELLED" for a in c_appts)
+        has_upcoming = bool(next_appt_obj)
+        is_no_consent = consent["code"] in ("NO_REPLY", "OPTED_OUT")
+
+        # Duplicate detection
+        dup_ids: List[str] = []
+        dup_reasons: List[str] = []
+        if len(digits) >= 7:
+            p_matches = [x for x in phone_groups.get(digits[-10:], []) if x != cid]
+            if p_matches:
+                dup_ids.extend(p_matches)
+                dup_reasons.append("Matching phone digits")
+        nm_key = display_name.lower()
+        n_matches = [x for x in name_groups.get(nm_key, []) if x != cid and x not in dup_ids]
+        if n_matches:
+            dup_ids.extend(n_matches)
+            dup_reasons.append("Matching patient name")
+        is_duplicate = len(dup_ids) > 0
+
+        recent_visits = []
+        for va in c_appts[:5]:
+            vdoc = doc_map.get(str(va.doctor_id))
+            vtype = "Walk-in" if str(va.queue_token or "").startswith("W") else "Consultation"
+            recent_visits.append(
+                {
+                    "id": str(va.id),
+                    "date_label": va.appointment_date.strftime("%d %b"),
+                    "appointment_date": va.appointment_date.isoformat(),
+                    "visit_type": vtype,
+                    "status": va.status.lower().replace("_", "-"),
+                    "doctor_name": vdoc.name if vdoc else "OPD",
+                    "queue_token": va.queue_token,
+                }
+            )
+
+        next_slot_disp = None
+        next_label = None
+        if next_appt_obj:
+            t_disp = next_appt_obj.slot_time.strftime("%I:%M %p").lstrip("0")
+            day_prefix = "Today" if next_appt_obj.appointment_date == today else next_appt_obj.appointment_date.strftime("%d %b")
+            next_slot_disp = f"{day_prefix} {t_disp}"
+            next_label = f"{day_prefix} {t_disp}" + (f", {next_doc.name}" if next_doc else "")
+
+        last_label = None
+        last_short = None
+        if last_appt_obj:
+            last_short = last_appt_obj.appointment_date.strftime("%d %b")
+            last_label = last_short + (f", {last_doc.name}" if last_doc else "")
+
+        merge_req = meta.get("merge_request") if isinstance(meta.get("merge_request"), dict) else None
+
+        dto = {
+            "id": cid,
+            "patient_code": patient_code,
+            "full_name": display_name,
+            "age": meta.get("age"),
+            "gender": meta.get("gender"),
+            "masked_phone": masked_phone,
+            "has_phone": len(digits) >= 7,
+            "last_visit_short": last_short,
+            "last_visit_label": last_label,
+            "next_appointment_short": next_slot_disp,
+            "next_appointment_label": next_label,
+            "next_appointment": (
+                {
+                    "id": str(next_appt_obj.id),
+                    "appointment_number": next_appt_obj.appointment_number,
+                    "queue_token": next_appt_obj.queue_token,
+                    "doctor_id": str(next_appt_obj.doctor_id),
+                    "doctor_name": next_doc.name if next_doc else "OPD",
+                    "appointment_date": next_appt_obj.appointment_date.isoformat(),
+                    "slot_time": next_appt_obj.slot_time.strftime("%H:%M"),
+                    "slot_time_display": next_appt_obj.slot_time.strftime("%I:%M %p").lstrip("0"),
+                    "status": next_appt_obj.status,
+                }
+                if next_appt_obj
+                else None
+            ),
+            "consent": consent,
+            "conversation_id": str(conv.id) if conv else None,
+            "total_visits": len(c_appts),
+            "recent_visits": recent_visits,
+            "has_today": has_today,
+            "has_upcoming": has_upcoming,
+            "is_duplicate": is_duplicate,
+            "duplicate_reasons": dup_reasons,
+            "duplicate_candidate_ids": dup_ids,
+            "merge_request": merge_req,
+        }
+
+        if search_norm:
+            haystack = " ".join(
+                [
+                    display_name.lower(),
+                    patient_code.lower(),
+                    digits.lower(),
+                    masked_phone.lower(),
+                    " ".join(str(a.queue_token or "").lower() for a in c_appts),
+                    " ".join(str(a.appointment_number or "").lower() for a in c_appts),
+                ]
+            )
+            if search_norm not in haystack:
+                continue
+
+        counts["all"] += 1
+        if has_today:
+            counts["today"] += 1
+        if has_upcoming:
+            counts["upcoming"] += 1
+        if is_no_consent:
+            counts["no_consent"] += 1
+        if is_duplicate:
+            counts["duplicates"] += 1
+
+        fm = (filter_mode or "all").strip().lower()
+        if fm == "today" and not has_today:
+            continue
+        if fm == "upcoming" and not has_upcoming:
+            continue
+        if fm in ("no-consent", "no_consent") and not is_no_consent:
+            continue
+        if fm == "duplicates" and not is_duplicate:
+            continue
+
+        records.append(dto)
+
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+    return {
+        "total_active_patients": counts["all"],
+        "counts": counts,
+        "patients": records[offset : offset + limit],
+        "kb_policy": {
+            "privacy_notice": "No clinical notes or results appear here. Reception sees visit records only.",
+            "active_documents_count": len(kb_docs),
+        },
+    }
+
+
+def create_patient_db(
+    db: Session,
+    tenant_id: str,
+    full_name: str,
+    patient_phone: str,
+    age: Optional[int] = None,
+    gender: Optional[str] = None,
+    email: Optional[str] = None,
+    whatsapp_consent: str = "NEW",
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Creates a front-desk patient record in platform_contacts with audit trail and duplicate detection."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+
+    clean_name = (full_name or "").strip()
+    digits = _normalize_phone_digits(patient_phone)
+    if len(clean_name) < 2:
+        return {"status": "ERROR", "message": "Patient full name must be at least 2 characters."}
+    if len(digits) < 7:
+        return {"status": "ERROR", "message": "Valid full phone number is required."}
+
+    norm_phone = f"+{digits}" if not str(patient_phone).strip().startswith("+") else str(patient_phone).strip()
+    suffix = digits[-10:] if len(digits) >= 10 else digits
+    existing = (
+        db.query(PlatformContact)
+        .filter(
+            PlatformContact.tenant_id == tenant_uuid,
+            (PlatformContact.customer_phone == norm_phone)
+            | (PlatformContact.customer_phone == digits)
+            | (PlatformContact.customer_phone.ilike(f"%{suffix}")),
+        )
+        .first()
+    )
+
+    now_utc = datetime.now(timezone.utc)
+    consent_norm = str(whatsapp_consent or "NEW").strip().upper()
+    if consent_norm not in ("OPTED_IN", "OPTED_OUT", "NO_REPLY", "NEW"):
+        consent_norm = "NEW"
+
+    duplicate_warning = None
+    if existing:
+        duplicate_warning = f"Matched existing patient record {existing.full_name or existing.customer_phone}; updated profile fields."
+        existing.full_name = clean_name
+        if email is not None and email.strip():
+            existing.email = email.strip()
+        meta = dict(existing.metadata_ or {})
+        if age is not None:
+            meta["age"] = int(age)
+        if gender:
+            meta["gender"] = gender.strip()
+        if consent_norm != "NEW":
+            meta["whatsapp_consent"] = consent_norm
+            meta["whatsapp_consent_at"] = now_utc.isoformat()
+        existing.metadata_ = meta
+        flag_modified(existing, "metadata_")
+        existing.updated_at = now_utc
+        contact = existing
+    else:
+        meta: Dict[str, Any] = {}
+        if age is not None:
+            meta["age"] = int(age)
+        if gender:
+            meta["gender"] = gender.strip()
+        if consent_norm != "NEW":
+            meta["whatsapp_consent"] = consent_norm
+            meta["whatsapp_consent_at"] = now_utc.isoformat()
+        contact = PlatformContact(
+            tenant_id=tenant_uuid,
+            customer_phone=norm_phone,
+            full_name=clean_name,
+            email=email.strip() if email and email.strip() else None,
+            tags=["PATIENT"],
+            metadata_=meta,
+        )
+        db.add(contact)
+        db.flush()
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="PATIENT_CREATED" if not existing else "PATIENT_UPDATED",
+            resource_type="CONTACT",
+            resource_id=str(contact.id),
+            details={"masked_phone": _mask_phone_display(contact.customer_phone), "consent": consent_norm},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "contact_id": str(contact.id),
+        "patient_code": _patient_short_code(contact),
+        "full_name": contact.full_name,
+        "masked_phone": _mask_phone_display(contact.customer_phone),
+        "duplicate_warning": duplicate_warning,
+    }
+
+
+def reveal_patient_phone_db(
+    db: Session,
+    tenant_id: str,
+    contact_id: str,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reveals a patient's full phone number for front-desk verification and writes an audit record."""
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        contact_uuid = uuid.UUID(str(contact_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid patient ID"}
+
+    contact = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == contact_uuid,
+    ).first()
+    if not contact:
+        return {"status": "ERROR", "message": "Patient not found"}
+
+    masked = _mask_phone_display(contact.customer_phone)
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="PATIENT_PHONE_REVEALED",
+            resource_type="CONTACT",
+            resource_id=str(contact.id),
+            details={"patient_name": contact.full_name or contact.push_name, "masked_phone": masked},
+        )
+    )
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "contact_id": str(contact.id),
+        "customer_phone": contact.customer_phone,
+        "masked_phone": masked,
+        "audited": True,
+    }
+
+
+def update_patient_consent_db(
+    db: Session,
+    tenant_id: str,
+    contact_id: str,
+    consent_status: str,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Updates WhatsApp opt-in/opt-out consent on platform_contacts metadata with audit trail."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        contact_uuid = uuid.UUID(str(contact_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid patient ID"}
+
+    norm = str(consent_status or "").strip().upper()
+    if norm not in ("OPTED_IN", "OPTED_OUT", "NO_REPLY"):
+        return {"status": "ERROR", "message": "Invalid consent status (use OPTED_IN, OPTED_OUT, or NO_REPLY)"}
+
+    contact = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == contact_uuid,
+    ).first()
+    if not contact:
+        return {"status": "ERROR", "message": "Patient not found"}
+
+    now_utc = datetime.now(timezone.utc)
+    meta = dict(contact.metadata_ or {})
+    meta["whatsapp_consent"] = norm
+    meta["whatsapp_consent_at"] = now_utc.isoformat()
+    contact.metadata_ = meta
+    flag_modified(contact, "metadata_")
+    contact.updated_at = now_utc
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="PATIENT_CONSENT_UPDATED",
+            resource_type="CONTACT",
+            resource_id=str(contact.id),
+            details={"whatsapp_consent": norm},
+        )
+    )
+    db.commit()
+
+    return {"status": "SUCCESS", "contact_id": str(contact.id), "whatsapp_consent": norm}
+
+
+def open_patient_inbox_db(
+    db: Session,
+    tenant_id: str,
+    contact_id: str,
+    branch_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Finds an existing TenantConversation for this patient or creates one linked to the active channel."""
+    from app.models.communication import TenantConversation
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        contact_uuid = uuid.UUID(str(contact_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid patient ID"}
+
+    contact = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == contact_uuid,
+    ).first()
+    if not contact:
+        return {"status": "ERROR", "message": "Patient not found"}
+
+    existing = (
+        db.query(TenantConversation)
+        .filter(
+            TenantConversation.tenant_id == tenant_uuid,
+            TenantConversation.contact_id == contact.id,
+        )
+        .order_by(TenantConversation.last_message_at.desc())
+        .first()
+    )
+    if existing:
+        return {"status": "SUCCESS", "conversation_id": str(existing.id), "created": False}
+
+    conn = (
+        db.query(ChannelConnection)
+        .filter(ChannelConnection.tenant_id == tenant_uuid, ChannelConnection.status == "CONNECTED")
+        .first()
+    )
+    if not conn:
+        conn = db.query(ChannelConnection).filter(ChannelConnection.tenant_id == tenant_uuid).first()
+    if not conn:
+        return {"status": "ERROR", "message": "No WhatsApp channel connection configured for this tenant."}
+
+    b_uuid = None
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            b_uuid = uuid.UUID(str(branch_id))
+        except ValueError:
+            b_uuid = conn.branch_id
+    else:
+        b_uuid = conn.branch_id
+
+    conv = TenantConversation(
+        tenant_id=tenant_uuid,
+        branch_id=b_uuid,
+        contact_id=contact.id,
+        channel_connection_id=conn.id,
+        session_key=f"desk-{contact.id}",
+        status="ACTIVE",
+        ai_paused=False,
+    )
+    db.add(conv)
+    db.commit()
+    return {"status": "SUCCESS", "conversation_id": str(conv.id), "created": True}
+
+
+def request_duplicate_merge_db(
+    db: Session,
+    tenant_id: str,
+    contact_id: str,
+    duplicate_contact_id: str,
+    reason: Optional[str] = None,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Submits an audited duplicate-patient merge request for clinic admin approval (non-destructive)."""
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    try:
+        primary_uuid = uuid.UUID(str(contact_id))
+        dup_uuid = uuid.UUID(str(duplicate_contact_id))
+    except ValueError:
+        return {"status": "ERROR", "message": "Invalid patient ID"}
+
+    if primary_uuid == dup_uuid:
+        return {"status": "ERROR", "message": "Select a different duplicate patient record to merge."}
+
+    primary = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == primary_uuid,
+    ).first()
+    duplicate = db.query(PlatformContact).filter(
+        PlatformContact.tenant_id == tenant_uuid,
+        PlatformContact.id == dup_uuid,
+    ).first()
+    if not primary or not duplicate:
+        return {"status": "ERROR", "message": "One or both patient records were not found."}
+
+    now_utc = datetime.now(timezone.utc)
+    merge_info = {
+        "status": "PENDING_ADMIN_APPROVAL",
+        "target_contact_id": str(primary.id),
+        "duplicate_contact_id": str(duplicate.id),
+        "duplicate_name": duplicate.full_name or duplicate.push_name or "Patient",
+        "duplicate_masked_phone": _mask_phone_display(duplicate.customer_phone),
+        "reason": (reason or "Front-desk detected duplicate patient record").strip(),
+        "requested_at": now_utc.isoformat(),
+        "requested_by": staff_user_id or "reception",
+    }
+
+    meta = dict(primary.metadata_ or {})
+    meta["merge_request"] = merge_info
+    primary.metadata_ = meta
+    flag_modified(primary, "metadata_")
+    primary.updated_at = now_utc
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=staff_user_id or "reception",
+            action="DUPLICATE_MERGE_REQUESTED",
+            resource_type="CONTACT",
+            resource_id=str(primary.id),
+            details=merge_info,
+        )
+    )
+    db.commit()
+
+    return {"status": "PENDING_ADMIN_APPROVAL", "merge_request": merge_info}

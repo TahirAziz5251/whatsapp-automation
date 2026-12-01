@@ -39,6 +39,12 @@ from app.services.clinic_service import (
     book_desk_appointment_db,
     lookup_patient_contact_db,
     get_walk_in_preview_db,
+    list_patients_directory_db,
+    create_patient_db,
+    reveal_patient_phone_db,
+    update_patient_consent_db,
+    open_patient_inbox_db,
+    request_duplicate_merge_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -78,11 +84,33 @@ class TransferDoctorRequest(BaseModel):
 
 class DeskBookRequest(BaseModel):
     patient_name: str = Field(..., min_length=2)
-    patient_phone: str = Field(..., min_length=10)
+    patient_phone: Optional[str] = Field(None)
+    contact_id: Optional[str] = Field(None, description="Optional existing contact UUID when booking with masked phone")
     doctor_id: str = Field(...)
     appointment_date: str = Field(..., description="YYYY-MM-DD")
     slot_time: str = Field(..., description="e.g. 10:30 AM")
     symptoms: Optional[str] = "General Consultation"
+
+
+class CreatePatientRequest(BaseModel):
+    full_name: str = Field(..., min_length=2)
+    patient_phone: str = Field(..., min_length=7)
+    age: Optional[int] = Field(None, ge=0, le=130)
+    gender: Optional[str] = Field(None, max_length=24)
+    email: Optional[str] = None
+    whatsapp_consent: Optional[str] = "NEW"
+    staff_user_id: Optional[str] = None
+
+
+class PatientConsentRequest(BaseModel):
+    consent_status: str = Field(..., description="OPTED_IN, OPTED_OUT, or NO_REPLY")
+    staff_user_id: Optional[str] = None
+
+
+class DuplicateMergeRequest(BaseModel):
+    duplicate_contact_id: str = Field(...)
+    reason: Optional[str] = None
+    staff_user_id: Optional[str] = None
 
 class ConsultationActionRequest(BaseModel):
     appointment_id: str = Field(...)
@@ -181,6 +209,128 @@ def lookup_patient_contact(
     """Walk-ins & Check-in: Detects existing patient in platform_contacts."""
     return lookup_patient_contact_db(db=db, tenant_id=x_tenant_id, phone_query=phone)
 
+
+@router.get("/patients")
+def list_patients_directory(
+    branch_id: Optional[str] = Query(None),
+    filter_mode: str = Query("all", description="all, today, upcoming, no_consent, duplicates"),
+    search: Optional[str] = Query(None),
+    limit: int = Query(120, ge=1, le=300),
+    offset: int = Query(0, ge=0),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Patients Directory (Front Desk): Returns masked contacts, consent status, duplicate flags, and date-only visits."""
+    return list_patients_directory_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        branch_id=branch_id,
+        filter_mode=filter_mode,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/patients")
+async def create_patient_record(
+    payload: CreatePatientRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Adds or updates a front-desk patient contact record in platform_contacts."""
+    res = create_patient_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        full_name=payload.full_name,
+        patient_phone=payload.patient_phone,
+        age=payload.age,
+        gender=payload.gender,
+        email=payload.email,
+        whatsapp_consent=payload.whatsapp_consent or "NEW",
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="PATIENT_UPDATED", data=res)
+    return res
+
+
+@router.post("/patients/{contact_id}/reveal-phone")
+def reveal_patient_phone(
+    contact_id: str,
+    staff_user_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Audited PII reveal: logs PATIENT_PHONE_REVEALED in tenant_audit_events before returning unmasked phone."""
+    res = reveal_patient_phone_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        contact_id=contact_id,
+        staff_user_id=staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=404, detail=res.get("message"))
+    return res
+
+
+@router.patch("/patients/{contact_id}/consent")
+async def update_patient_consent(
+    contact_id: str,
+    payload: PatientConsentRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Updates WhatsApp consent status (OPTED_IN / OPTED_OUT / NO_REPLY) with audit logging."""
+    res = update_patient_consent_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        contact_id=contact_id,
+        consent_status=payload.consent_status,
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="PATIENT_UPDATED", data=res)
+    return res
+
+
+@router.post("/patients/{contact_id}/open-inbox")
+def open_patient_whatsapp_inbox(
+    contact_id: str,
+    branch_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Ensures a conversation thread exists for this patient and returns its conversation_id for /reception/inbox."""
+    res = open_patient_inbox_db(db=db, tenant_id=x_tenant_id, contact_id=contact_id, branch_id=branch_id)
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    return res
+
+
+@router.post("/patients/{contact_id}/request-merge")
+async def request_patient_duplicate_merge(
+    contact_id: str,
+    payload: DuplicateMergeRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Logs a non-destructive duplicate-patient merge request requiring admin approval."""
+    res = request_duplicate_merge_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        contact_id=contact_id,
+        duplicate_contact_id=payload.duplicate_contact_id,
+        reason=payload.reason,
+        staff_user_id=payload.staff_user_id,
+    )
+    if res.get("status") == "ERROR":
+        raise HTTPException(status_code=400, detail=res.get("message"))
+    await broadcaster.broadcast(tenant_id=x_tenant_id, event_type="PATIENT_UPDATED", data=res)
+    return res
+
 @router.get("/walk-ins/preview")
 def preview_walk_in_queue(
     doctor_id: Optional[str] = Query(None),
@@ -250,6 +400,7 @@ async def desk_book_appointment(
         appointment_date=payload.appointment_date,
         slot_time=payload.slot_time,
         symptoms=payload.symptoms,
+        contact_id=payload.contact_id,
     )
     if result.get("status") != "CONFIRMED":
         raise HTTPException(status_code=400, detail=result.get("message") or "Unable to book slot")

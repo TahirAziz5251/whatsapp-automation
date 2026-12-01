@@ -165,7 +165,8 @@ export const clinicApi = {
   bookDeskAppointment: (
     data: {
       patient_name: string;
-      patient_phone: string;
+      patient_phone?: string;
+      contact_id?: string;
       doctor_id: string;
       appointment_date: string;
       slot_time: string;
@@ -235,6 +236,79 @@ export const clinicApi = {
     const qs = q.toString() ? `?${q.toString()}` : "";
     return fetchFromApi<any>(`/clinic/walk-ins/preview${qs}`, { method: "GET" }, tenantId);
   },
+
+  getPatients: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { branch_id?: string | null; filter_mode?: string; search?: string; limit?: number; offset?: number }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.filter_mode) q.set("filter_mode", params.filter_mode);
+    if (params?.search) q.set("search", params.search);
+    if (params?.limit) q.set("limit", String(params.limit));
+    if (params?.offset) q.set("offset", String(params.offset));
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/patients${qs}`, { method: "GET" }, tenantId);
+  },
+
+  createPatient: (
+    data: {
+      full_name: string;
+      patient_phone: string;
+      age?: number;
+      gender?: string;
+      email?: string;
+      whatsapp_consent?: string;
+      staff_user_id?: string;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) => fetchFromApi<any>("/clinic/patients", { method: "POST", body: JSON.stringify(data) }, tenantId),
+
+  revealPatientPhone: (
+    contactId: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) => {
+    const qs = staffUserId ? `?staff_user_id=${encodeURIComponent(staffUserId)}` : "";
+    return fetchFromApi<any>(`/clinic/patients/${contactId}/reveal-phone${qs}`, { method: "POST" }, tenantId);
+  },
+
+  updatePatientConsent: (
+    contactId: string,
+    consentStatus: "OPTED_IN" | "OPTED_OUT" | "NO_REPLY",
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/patients/${contactId}/consent`,
+      { method: "PATCH", body: JSON.stringify({ consent_status: consentStatus, staff_user_id: staffUserId }) },
+      tenantId
+    ),
+
+  openPatientInbox: (
+    contactId: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    branchId?: string | null
+  ) => {
+    const qs = branchId ? `?branch_id=${encodeURIComponent(branchId)}` : "";
+    return fetchFromApi<any>(`/clinic/patients/${contactId}/open-inbox${qs}`, { method: "POST" }, tenantId);
+  },
+
+  requestDuplicateMerge: (
+    contactId: string,
+    duplicateContactId: string,
+    reason?: string,
+    tenantId: string = DEFAULT_TENANT_ID,
+    staffUserId?: string
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/patients/${contactId}/request-merge`,
+      {
+        method: "POST",
+        body: JSON.stringify({ duplicate_contact_id: duplicateContactId, reason, staff_user_id: staffUserId }),
+      },
+      tenantId
+    ),
 
   callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID, appointmentId?: string) =>
     fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, appointment_id: appointmentId || null }) }, tenantId),

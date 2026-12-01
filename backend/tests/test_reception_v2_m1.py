@@ -418,3 +418,109 @@ def test_m5a_walkins_preview_lookup_and_registration(client):
         assert lk["matches"][0]["total_visits"] >= 1
     finally:
         _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)
+
+
+def test_m6_patients_directory_reveal_consent_open_inbox_and_merge_request():
+    """Verifies M6 /clinic/patients directory, audited phone reveal, consent filtering, duplicate merge request, and open-inbox."""
+    client = TestClient(app)
+    phone1 = "+923009911223"
+    phone2 = "+923009911224"
+    dup_name = "M6 Duplicate Patient"
+    try:
+        # 1. Create two patients sharing full_name so real duplicate detector flags them
+        r1 = client.post(
+            "/api/v1/clinic/patients",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "full_name": dup_name,
+                "patient_phone": phone1,
+                "age": 31,
+                "gender": "Female",
+                "whatsapp_consent": "OPTED_IN",
+            },
+        )
+        assert r1.status_code == 200
+        cid1 = r1.json()["contact_id"]
+
+        r2 = client.post(
+            "/api/v1/clinic/patients",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "full_name": dup_name,
+                "patient_phone": phone2,
+                "age": 31,
+                "gender": "Female",
+                "whatsapp_consent": "NO_REPLY",
+            },
+        )
+        assert r2.status_code == 200
+        cid2 = r2.json()["contact_id"]
+
+        # 2. List with filter_mode=duplicates -> verifies masked phone & zero raw phone leak
+        list_res = client.get(
+            "/api/v1/clinic/patients",
+            params={"filter_mode": "duplicates", "search": dup_name},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert list_res.status_code == 200
+        data = list_res.json()
+        assert data["total_active_patients"] >= 2
+        assert "No clinical notes or results appear here" in data["kb_policy"]["privacy_notice"]
+        match1 = next((p for p in data["patients"] if p["id"] == cid1), None)
+        assert match1 is not None
+        assert match1["is_duplicate"] is True
+        assert cid2 in match1["duplicate_candidate_ids"]
+        assert "***" in match1["masked_phone"]
+        assert "customer_phone" not in match1
+
+        # 3. Audited phone reveal writes PATIENT_PHONE_REVEALED
+        rev_res = client.post(
+            f"/api/v1/clinic/patients/{cid1}/reveal-phone",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert rev_res.status_code == 200
+        assert rev_res.json()["customer_phone"] == phone1
+        assert rev_res.json()["audited"] is True
+
+        audit_res = client.get(
+            "/api/v1/crm/audit-events",
+            params={"action": "PATIENT_PHONE_REVEALED"},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert audit_res.status_code == 200
+        assert any(e["resource_id"] == cid1 for e in audit_res.json())
+
+        # 4. Update consent -> OPTED_OUT appears under no_consent filter
+        con_res = client.patch(
+            f"/api/v1/clinic/patients/{cid1}/consent",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"consent_status": "OPTED_OUT"},
+        )
+        assert con_res.status_code == 200
+        nc_res = client.get(
+            "/api/v1/clinic/patients",
+            params={"filter_mode": "no_consent", "search": dup_name},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert nc_res.status_code == 200
+        assert any(p["id"] == cid1 and p["consent"]["code"] == "OPTED_OUT" for p in nc_res.json()["patients"])
+
+        # 5. Request duplicate merge -> PENDING_ADMIN_APPROVAL
+        m_res = client.post(
+            f"/api/v1/clinic/patients/{cid1}/request-merge",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"duplicate_contact_id": cid2, "reason": "Same person and DOB"},
+        )
+        assert m_res.status_code == 200
+        assert m_res.json()["status"] == "PENDING_ADMIN_APPROVAL"
+
+        # 6. Open-inbox returns valid conversation_id
+        inb_res = client.post(
+            f"/api/v1/clinic/patients/{cid1}/open-inbox",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert inb_res.status_code == 200
+        assert inb_res.json()["conversation_id"]
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, phone1)
+        _cleanup_phone_records(ALPHA_TENANT_ID, phone2)

@@ -13,6 +13,8 @@ export default function NewAppointmentModal({
   defaultSlot,
   defaultPatientName,
   defaultPatientPhone,
+  defaultContactId,
+  maskedPhoneHint,
   defaultSymptoms,
   arrivalMinutes = 15,
   submitting,
@@ -27,6 +29,8 @@ export default function NewAppointmentModal({
   defaultSlot?: string;
   defaultPatientName?: string;
   defaultPatientPhone?: string;
+  defaultContactId?: string;
+  maskedPhoneHint?: string;
   defaultSymptoms?: string;
   arrivalMinutes?: number;
   submitting: boolean;
@@ -34,6 +38,7 @@ export default function NewAppointmentModal({
   onSubmit: (payload: {
     patient_name: string;
     patient_phone: string;
+    contact_id?: string;
     doctor_id: string;
     appointment_date: string;
     slot_time: string;
@@ -105,6 +110,7 @@ export default function NewAppointmentModal({
       await onSubmit({
         patient_name: patientName.trim(),
         patient_phone: patientPhone.trim(),
+        contact_id: defaultContactId,
         doctor_id: doctorId,
         appointment_date: dateStr,
         slot_time: slotTime,
@@ -170,14 +176,16 @@ export default function NewAppointmentModal({
               />
             </div>
             <div>
-              <label className="block text-[12px] font-semibold text-gt-ink mb-1">WhatsApp Mobile</label>
+              <label className="block text-[12px] font-semibold text-gt-ink mb-1">
+                WhatsApp Mobile {defaultContactId ? "(optional override)" : ""}
+              </label>
               <input
                 type="tel"
-                required
-                minLength={10}
+                required={!defaultContactId}
+                minLength={defaultContactId ? undefined : 10}
                 value={patientPhone}
                 onChange={(e) => setPatientPhone(e.target.value)}
-                placeholder="e.g. 923001234567"
+                placeholder={maskedPhoneHint ? `Registered: ${maskedPhoneHint}` : "e.g. 923001234567"}
                 className="w-full h-10 px-3 bg-gt-surface-low border border-gt-line rounded-gt-input text-[13px] text-gt-ink tabular-nums focus:outline-none focus:ring-2 focus:ring-gt-focus"
               />
             </div>
