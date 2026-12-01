@@ -1615,7 +1615,7 @@ def walk_in_entry_db(
     db: Session,
     tenant_id: str,
     patient_name: str,
-    patient_phone: str,
+    patient_phone: Optional[str],
     doctor_id: str,
     symptoms: Optional[str] = None,
     priority: str = "NORMAL",
@@ -1623,24 +1623,34 @@ def walk_in_entry_db(
     """Registers a walk-in patient immediately at reception and marks them as CHECKED_IN."""
     db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
     tenant_uuid = uuid.UUID(str(tenant_id))
-    clean_phone = "".join(filter(str.isdigit, patient_phone))
+    clean_phone = "".join(filter(str.isdigit, patient_phone or ""))
+    has_phone = len(clean_phone) >= 7
+    contact_lookup_phone = clean_phone if has_phone else f"WALKIN-{uuid.uuid4().hex[:8].upper()}"
     norm_priority = "STAT" if str(priority or "").strip().upper() == "STAT" else "NORMAL"
 
     # 1. Upsert Contact
-    contact = db.query(PlatformContact).filter(
-        PlatformContact.tenant_id == tenant_uuid,
-        PlatformContact.customer_phone == clean_phone
-    ).first()
+    contact = (
+        db.query(PlatformContact)
+        .filter(
+            PlatformContact.tenant_id == tenant_uuid,
+            PlatformContact.customer_phone == contact_lookup_phone,
+        )
+        .first()
+        if has_phone
+        else None
+    )
 
     if not contact:
         contact = PlatformContact(
             tenant_id=tenant_uuid,
-            customer_phone=clean_phone,
+            customer_phone=contact_lookup_phone,
             full_name=patient_name,
             push_name=patient_name
         )
         db.add(contact)
         db.flush()
+    elif patient_name.strip() and not contact.full_name:
+        contact.full_name = patient_name.strip()
 
     # 2. Resolve Doctor
     try:
@@ -4208,3 +4218,188 @@ def book_desk_appointment_db(
             )
             db.commit()
     return res
+
+
+def lookup_patient_contact_db(
+    db: Session,
+    tenant_id: str,
+    phone_query: str,
+) -> Dict[str, Any]:
+    """Detects an existing patient in platform_contacts by phone digits + recent appointment count."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    digits = "".join(filter(str.isdigit, phone_query or ""))
+    if len(digits) < 7:
+        return {"found": False, "matches": []}
+
+    suffix = digits[-10:] if len(digits) >= 10 else digits
+    rows = (
+        db.query(PlatformContact)
+        .filter(
+            PlatformContact.tenant_id == tenant_uuid,
+            (PlatformContact.customer_phone == digits) | (PlatformContact.customer_phone.ilike(f"%{suffix}")),
+        )
+        .order_by(PlatformContact.updated_at.desc())
+        .limit(5)
+        .all()
+    )
+    if not rows:
+        return {"found": False, "matches": []}
+
+    matches: List[Dict[str, Any]] = []
+    for c in rows:
+        total_apts = (
+            db.query(ClinicAppointment)
+            .filter(
+                ClinicAppointment.tenant_id == tenant_uuid,
+                ClinicAppointment.contact_id == c.id,
+            )
+            .count()
+        )
+        last_apt = (
+            db.query(ClinicAppointment, ClinicDoctor)
+            .join(
+                ClinicDoctor,
+                (ClinicAppointment.tenant_id == ClinicDoctor.tenant_id)
+                & (ClinicAppointment.doctor_id == ClinicDoctor.id),
+            )
+            .filter(
+                ClinicAppointment.tenant_id == tenant_uuid,
+                ClinicAppointment.contact_id == c.id,
+            )
+            .order_by(ClinicAppointment.appointment_date.desc(), ClinicAppointment.created_at.desc())
+            .first()
+        )
+        matches.append(
+            {
+                "contact_id": str(c.id),
+                "full_name": c.full_name or c.push_name or "Patient",
+                "customer_phone": c.customer_phone,
+                "masked_phone": _mask_phone_display(c.customer_phone),
+                "total_visits": total_apts,
+                "last_visit_date": last_apt[0].appointment_date.strftime("%Y-%m-%d") if last_apt else None,
+                "last_doctor_id": str(last_apt[1].id) if last_apt else None,
+                "last_doctor_name": last_apt[1].name if last_apt else None,
+            }
+        )
+
+    return {"found": True, "matches": matches}
+
+
+def get_walk_in_preview_db(
+    db: Session,
+    tenant_id: str,
+    doctor_id: Optional[str] = None,
+    priority: str = "NORMAL",
+    branch_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes live next DB token preview, queue position, ETA from clinic_live_queues, and shortest-wait doctor."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+    today_weekday = today.strftime("%A").lower()
+    norm_priority = "STAT" if str(priority or "").strip().upper() == "STAT" else "NORMAL"
+
+    branch_uuid = None
+    if branch_id and branch_id not in ("all", "ALL"):
+        try:
+            branch_uuid = uuid.UUID(str(branch_id))
+        except ValueError:
+            branch_uuid = None
+
+    doc_q = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.is_active == True)
+    if branch_uuid:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id.is_(None)))
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+
+    scheds = db.query(ClinicDoctorSchedule).filter(
+        ClinicDoctorSchedule.tenant_id == tenant_uuid,
+        ClinicDoctorSchedule.is_active == True,
+    ).all()
+    queues = db.query(ClinicLiveQueue).filter(
+        ClinicLiveQueue.tenant_id == tenant_uuid,
+        ClinicLiveQueue.queue_date == today,
+    ).all()
+    queue_by_doc = {str(q.doctor_id): q for q in queues}
+
+    today_apts = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.appointment_date == today,
+    ).all()
+
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    tenant_settings = (tenant.settings or {}) if tenant else {}
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+
+    doctor_options: List[Dict[str, Any]] = []
+    for d in doctors:
+        d_all = [a for a in today_apts if a.doctor_id == d.id]
+        d_waiting = [a for a in d_all if a.status == "CHECKED_IN"]
+        d_called_or_in = [a for a in d_all if a.status in ("CALLED", "IN_CONSULTATION")]
+        d_stat_waiting = [a for a in d_waiting if getattr(a, "priority", "NORMAL") == "STAT"]
+        d_scheds = [s for s in scheds if s.doctor_id == d.id and (s.day_of_week or "").strip().lower() == today_weekday]
+        q_row = queue_by_doc.get(str(d.id))
+        wait_per_pt = int(q_row.estimated_wait_minutes_per_patient) if (q_row and q_row.estimated_wait_minutes_per_patient) else 15
+
+        ahead_count = len(d_stat_waiting) + len(d_called_or_in) if norm_priority == "STAT" else len(d_waiting) + len(d_called_or_in)
+        queue_position = ahead_count + 1
+        est_wait_minutes = ahead_count * wait_per_pt
+
+        token_prefix = d.name.split()[-1][0].upper() if d.name else "W"
+        series_prefix = "S" if norm_priority == "STAT" else "W"
+        preview_token = f"{series_prefix}-{token_prefix}{str(len(d_all) + 1).zfill(2)}"
+
+        eligible_normal = not bool(getattr(d, "is_on_break", False)) and not bool(getattr(d, "walk_ins_paused", False))
+        doctor_options.append(
+            {
+                "id": str(d.id),
+                "name": d.name,
+                "specialty": d.specialty,
+                "room_number": d.room_number,
+                "fee_pkr": float(d.fee_pkr or 0),
+                "is_on_break": bool(getattr(d, "is_on_break", False)),
+                "break_reason": getattr(d, "break_reason", None),
+                "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
+                "on_duty_today": bool(d_scheds or d_all),
+                "eligible_for_normal": eligible_normal,
+                "waiting_count": len(d_waiting),
+                "active_cabin_count": len(d_called_or_in),
+                "wait_per_patient_minutes": wait_per_pt,
+                "queue_position": queue_position,
+                "estimated_wait_minutes": est_wait_minutes,
+                "preview_token": preview_token,
+                "is_shortest_wait": False,
+            }
+        )
+
+    # Identify real shortest-wait eligible doctor from DB
+    eligible_list = [x for x in doctor_options if x["eligible_for_normal"]] or doctor_options
+    shortest_doc_id = None
+    if eligible_list:
+        shortest_item = min(
+            eligible_list,
+            key=lambda x: (0 if x["on_duty_today"] else 1, x["estimated_wait_minutes"], x["waiting_count"], x["name"]),
+        )
+        shortest_doc_id = shortest_item["id"]
+        for opt in doctor_options:
+            if opt["id"] == shortest_doc_id:
+                opt["is_shortest_wait"] = True
+
+    selected = next((x for x in doctor_options if doctor_id and x["id"] == str(doctor_id)), None)
+    if not selected:
+        selected = next((x for x in doctor_options if x["id"] == shortest_doc_id), doctor_options[0] if doctor_options else None)
+
+    return {
+        "date": today.strftime("%Y-%m-%d"),
+        "priority": norm_priority,
+        "shortest_wait_doctor_id": shortest_doc_id,
+        "selected_preview": selected,
+        "doctors": doctor_options,
+        "kb_policy": {
+            "arrival_minutes": int(tenant_settings.get("arrival_minutes") or 15),
+            "cancellation_window_hours": int(tenant_settings.get("cancellation_window_hours") or 2),
+            "emergency_number": tenant_settings.get("emergency_number") or "1122",
+            "active_documents_count": len(kb_docs),
+        },
+    }

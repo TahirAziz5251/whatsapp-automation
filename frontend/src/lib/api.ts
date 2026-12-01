@@ -217,8 +217,23 @@ export const clinicApi = {
       body: JSON.stringify({ reason: reason || null }),
     }, tenantId),
 
-  walkIn: (data: { patient_name: string; patient_phone: string; doctor_id: string; symptoms?: string; priority?: "NORMAL" | "STAT" }, tenantId: string = DEFAULT_TENANT_ID) =>
+  walkIn: (data: { patient_name: string; patient_phone?: string; doctor_id: string; symptoms?: string; priority?: "NORMAL" | "STAT" }, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/walk-in", { method: "POST", body: JSON.stringify(data) }, tenantId),
+
+  lookupContact: (phone: string, tenantId: string = DEFAULT_TENANT_ID) =>
+    fetchFromApi<any>(`/clinic/contacts/lookup?phone=${encodeURIComponent(phone)}`, { method: "GET" }, tenantId),
+
+  getWalkInPreview: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { doctor_id?: string | null; priority?: "NORMAL" | "STAT"; branch_id?: string | null }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.doctor_id) q.set("doctor_id", params.doctor_id);
+    if (params?.priority) q.set("priority", params.priority);
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/walk-ins/preview${qs}`, { method: "GET" }, tenantId);
+  },
 
   callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID, appointmentId?: string) =>
     fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, appointment_id: appointmentId || null }) }, tenantId),

@@ -368,3 +368,53 @@ def test_m4_appointments_schedule_book_reschedule_and_cancel(client):
         assert cancel_res.json()["status"] == "CANCELLED"
     finally:
         _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)
+
+
+def test_m5a_walkins_preview_lookup_and_registration(client):
+    test_phone = "923009998866"
+    _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)
+    try:
+        # 1. Live Preview returns shortest_wait_doctor_id, preview_token, queue_position, estimated_wait_minutes
+        prev_res = client.get(
+            "/api/v1/clinic/walk-ins/preview",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert prev_res.status_code == 200
+        pv = prev_res.json()
+        assert pv["shortest_wait_doctor_id"]
+        assert pv["selected_preview"]["preview_token"].startswith("W-")
+        assert pv["selected_preview"]["queue_position"] >= 1
+        assert isinstance(pv["selected_preview"]["estimated_wait_minutes"], int)
+        assert "kb_policy" in pv
+
+        doc_id = pv["shortest_wait_doctor_id"]
+        expected_token = pv["selected_preview"]["preview_token"]
+
+        # 2. Register walk-in -> matches exact preview token & creates platform_contacts row
+        w_res = client.post(
+            "/api/v1/clinic/walk-in",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_name": "M5A Existing Lookup Patient",
+                "patient_phone": test_phone,
+                "doctor_id": doc_id,
+                "symptoms": "Skin rash walk-in",
+                "priority": "NORMAL",
+            },
+        )
+        assert w_res.status_code == 200
+        assert w_res.json()["queue_token"] == expected_token
+
+        # 3. Existing-patient detection in platform_contacts finds the patient with >=1 visit
+        lk_res = client.get(
+            "/api/v1/clinic/contacts/lookup",
+            params={"phone": test_phone},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert lk_res.status_code == 200
+        lk = lk_res.json()
+        assert lk["found"] is True
+        assert lk["matches"][0]["full_name"] == "M5A Existing Lookup Patient"
+        assert lk["matches"][0]["total_visits"] >= 1
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, test_phone)

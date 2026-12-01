@@ -37,6 +37,8 @@ from app.services.clinic_service import (
     reschedule_appointment_db,
     get_appointments_schedule_db,
     book_desk_appointment_db,
+    lookup_patient_contact_db,
+    get_walk_in_preview_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -53,7 +55,7 @@ def get_tenant_db(x_tenant_id: str = Header(..., alias="X-Tenant-ID"), db: Sessi
 # Request Models
 class WalkInRequest(BaseModel):
     patient_name: str = Field(..., min_length=2)
-    patient_phone: str = Field(..., min_length=10)
+    patient_phone: Optional[str] = ""
     doctor_id: str = Field(...)
     symptoms: Optional[str] = "Walk-in Urgent Consultation"
     priority: str = Field("NORMAL", description="NORMAL or STAT")
@@ -169,6 +171,32 @@ def list_doctors(
         }
         for d in doctors
     ]
+
+@router.get("/contacts/lookup")
+def lookup_patient_contact(
+    phone: str = Query(..., description="Patient phone digits to check against platform_contacts"),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Walk-ins & Check-in: Detects existing patient in platform_contacts."""
+    return lookup_patient_contact_db(db=db, tenant_id=x_tenant_id, phone_query=phone)
+
+@router.get("/walk-ins/preview")
+def preview_walk_in_queue(
+    doctor_id: Optional[str] = Query(None),
+    priority: str = Query("NORMAL"),
+    branch_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Walk-ins & Check-in: Live token preview, shortest-wait doctor suggestion, and clinic_live_queues ETA."""
+    return get_walk_in_preview_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        doctor_id=doctor_id,
+        priority=priority,
+        branch_id=branch_id,
+    )
 
 @router.get("/appointments/schedule")
 def get_appointments_schedule(
