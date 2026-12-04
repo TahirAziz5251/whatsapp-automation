@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState } from "react";
-import { CalendarDays, Info } from "lucide-react";
 import { WeeklyMatrixCell, WeeklyMatrixColumn, WeeklyMatrixRow } from "./DoctorsTypes";
 
 interface WeeklyAvailabilityMatrixProps {
@@ -14,15 +13,15 @@ interface WeeklyAvailabilityMatrixProps {
 function getCellStyle(cell: WeeklyMatrixCell): string {
   switch (cell.load_level) {
     case "BOOKED":
-      return "bg-gt-primary text-white hover:opacity-90";
+      return "bg-gt-primary hover:opacity-90";
     case "BUSY":
-      return "bg-[#3b6564] text-white hover:opacity-90";
+      return "bg-[#5FA89E] hover:opacity-90";
     case "LIGHT":
-      return "bg-gt-primary-100 text-gt-primary hover:bg-gt-primary-50 border border-gt-primary/15";
+      return "bg-[#C2E2DD] hover:opacity-90";
     case "BREAK":
-      return "bg-gt-warn-bg text-gt-warn border border-gt-warn/30";
+      return "bg-gt-warn-bg border border-gt-warn/30 hover:opacity-90";
     default:
-      return "bg-gt-surface-low text-gt-muted border border-gt-line/60";
+      return "bg-[#EEF2F5] hover:bg-[#E4EBEF]";
   }
 }
 
@@ -35,31 +34,25 @@ export default function WeeklyAvailabilityMatrix({
   const [selectedCell, setSelectedCell] = useState<WeeklyMatrixCell | null>(null);
 
   return (
-    <section className="bg-gt-surface rounded-gt-card border border-gt-line p-5 shadow-xs flex flex-col">
-      {/* Matrix Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <CalendarDays className="w-5 h-5 text-gt-primary" />
-          <h3 className="text-[16px] font-bold text-gt-ink">Weekly availability</h3>
-          <span className="px-2.5 py-0.5 rounded-full bg-gt-surface-low border border-gt-line text-gt-muted text-[10.5px] font-bold uppercase tracking-wider">
-            Read-only for reception
-          </span>
+    <section className="bg-gt-surface rounded-xl p-6 border border-gt-line/80 shadow-sm flex flex-col">
+      {/* Matrix Header matching Stitch code.html L138 */}
+      <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h3 className="text-[16px] font-bold text-gt-ink">
+            Weekly availability (read-only for reception)
+          </h3>
           {filteredDoctorName && (
-            <span className="px-2.5 py-0.5 rounded-full bg-gt-primary-50 text-gt-primary text-[11px] font-semibold">
+            <span className="px-2.5 py-0.5 rounded-full bg-gt-primary-50 text-gt-primary text-[11.5px] font-semibold">
               {filteredDoctorName}
             </span>
           )}
         </div>
-
-        <div className="flex items-center gap-2 text-[12px] text-gt-muted">
-          <Info className="w-4 h-4 shrink-0 text-gt-primary" />
-          <span>
-            Week {weekRangeLabel} • Slots sync live from bookings
-          </span>
-        </div>
+        <span className="text-[12px] text-gt-muted tabular-nums">
+          {weekRangeLabel}
+        </span>
       </div>
 
-      {/* Responsive Heatmap Grid */}
+      {/* Clean Heatmap Grid Container matching Stitch code.html L142-244 */}
       {rows.length === 0 ? (
         <div className="py-10 text-center text-[13px] text-gt-muted border border-dashed border-gt-line rounded-xl">
           No active weekly doctor schedules found in database for this branch.
@@ -67,38 +60,27 @@ export default function WeeklyAvailabilityMatrix({
       ) : (
         <div className="overflow-x-auto pb-2">
           <div className="min-w-[740px] flex flex-col gap-2">
-            {/* Columns Header */}
-            <div className="grid grid-cols-[68px_repeat(7,1fr)] items-center text-center py-1 gap-2">
+            {/* Day Columns Header */}
+            <div className="grid grid-cols-[56px_repeat(7,1fr)] items-center text-center text-[12px] font-semibold text-gt-muted py-1 gap-3">
               <div />
               {columns.map((col) => (
-                <div key={col.date} className="flex flex-col items-center">
-                  <span
-                    className={`text-[13px] font-bold ${
-                      col.is_today ? "text-gt-primary" : "text-gt-ink"
-                    }`}
-                  >
-                    {col.day_short}
-                  </span>
-                  <span
-                    className={`text-[10.5px] tabular-nums ${
-                      col.is_today
-                        ? "text-gt-primary font-semibold"
-                        : "text-gt-muted"
-                    }`}
-                  >
-                    {col.date_label}
-                  </span>
+                <div
+                  key={col.date}
+                  className={col.is_today ? "text-gt-primary font-bold" : "text-gt-muted"}
+                  title={`${col.day_name}, ${col.date_label}`}
+                >
+                  {col.day_short}
                 </div>
               ))}
             </div>
 
-            {/* Dynamic Hourly Rows */}
+            {/* Dynamic Hourly Rows derived strictly from DB schedules */}
             {rows.map((row) => (
               <div
                 key={row.hour}
-                className="grid grid-cols-[68px_repeat(7,1fr)] items-center gap-2"
+                className="grid grid-cols-[56px_repeat(7,1fr)] items-center gap-3 text-right"
               >
-                <span className="text-[12px] font-medium text-gt-muted text-right pr-2 tabular-nums">
+                <span className="text-[12px] font-medium text-gt-muted pr-2 tabular-nums">
                   {row.hour_label}
                 </span>
 
@@ -107,25 +89,19 @@ export default function WeeklyAvailabilityMatrix({
                     selectedCell?.date === cell.date && selectedCell?.hour === cell.hour;
                   const tooltip =
                     cell.capacity_slots > 0
-                      ? `${cell.day_short} ${cell.hour_label} — ${cell.label} (${cell.booked_count}/${cell.capacity_slots} booked)`
-                      : `${cell.day_short} ${cell.hour_label} — No doctor scheduled`;
+                      ? `${cell.day_short} ${cell.hour_label} - ${cell.label} (${cell.booked_count}/${cell.capacity_slots} booked)`
+                      : `${cell.day_short} ${cell.hour_label} - Off / break`;
                   return (
                     <button
                       key={`${cell.date}-${cell.hour}`}
                       type="button"
                       onClick={() => setSelectedCell(cell)}
                       title={tooltip}
-                      className={`h-10 rounded-lg text-[10.5px] font-bold uppercase tracking-wide flex items-center justify-center gap-1 transition-all ${getCellStyle(
+                      aria-label={tooltip}
+                      className={`h-9 rounded-lg transition-all cursor-pointer ${getCellStyle(
                         cell
                       )} ${isSelected ? "ring-2 ring-gt-focus ring-offset-1" : ""}`}
-                    >
-                      <span>{cell.label}</span>
-                      {cell.capacity_slots > 0 && (
-                        <span className="opacity-80 font-mono text-[9.5px] normal-case">
-                          {cell.booked_count}/{cell.capacity_slots}
-                        </span>
-                      )}
-                    </button>
+                    />
                   );
                 })}
               </div>
@@ -134,7 +110,7 @@ export default function WeeklyAvailabilityMatrix({
         </div>
       )}
 
-      {/* Selected Cell Live Breakdown Drawer/Strip */}
+      {/* Interactive Cell Drill-Down on Click (Zero Hallucination DB Telemetry) */}
       {selectedCell && (
         <div className="mt-3 p-3 rounded-lg bg-gt-surface-low border border-gt-line flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[12px]">
           <div>
@@ -143,8 +119,8 @@ export default function WeeklyAvailabilityMatrix({
             </span>
             <span className="text-gt-muted ml-2">
               {selectedCell.capacity_slots > 0
-                ? `${selectedCell.booked_count} booked of ${selectedCell.capacity_slots} slot capacity`
-                : "No scheduled doctors during this hour"}
+                ? `${selectedCell.booked_count} booked / ${selectedCell.capacity_slots} slots (${selectedCell.label})`
+                : "Off / no doctor scheduled"}
             </span>
           </div>
           {selectedCell.doctors.length > 0 && (
@@ -166,23 +142,23 @@ export default function WeeklyAvailabilityMatrix({
         </div>
       )}
 
-      {/* Legend & Admin Helper Notice */}
-      <div className="mt-5 pt-4 border-t border-gt-line flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-4 text-[12px] font-medium text-gt-ink">
+      {/* Legend & Admin Helper Notice matching Stitch code.html L246-270 */}
+      <div className="mt-4 pt-2 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-4 text-[12px] font-medium text-gt-muted">
           <div className="flex items-center gap-2">
-            <span className="w-3.5 h-3.5 rounded bg-gt-primary" />
+            <span className="w-3 h-3 rounded-sm bg-gt-primary" />
             <span>Booked</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-3.5 h-3.5 rounded bg-[#3b6564]" />
+            <span className="w-3 h-3 rounded-sm bg-[#5FA89E]" />
             <span>Busy</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-3.5 h-3.5 rounded bg-gt-primary-100 border border-gt-primary/20" />
+            <span className="w-3 h-3 rounded-sm bg-[#C2E2DD]" />
             <span>Light</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-3.5 h-3.5 rounded bg-gt-surface-low border border-gt-line" />
+            <span className="w-3 h-3 rounded-sm bg-[#EEF2F5]" />
             <span>Off / break</span>
           </div>
         </div>

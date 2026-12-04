@@ -206,7 +206,7 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
       : pathname === "/reception/follow-ups"
       ? "Follow-ups"
       : pathname === "/reception/doctors"
-      ? "Doctors & Availability"
+      ? "Doctors and Availability"
       : "Reception Desk Console";
 
   const sidebarContent = (isMobileDrawer: boolean) => {
