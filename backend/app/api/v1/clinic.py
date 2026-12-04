@@ -51,6 +51,8 @@ from app.services.clinic_service import (
     create_followup_task_for_contact_db,
     get_whatsapp_channel_status_db,
     request_whatsapp_pairing_code_db,
+    get_doctors_availability_db,
+    flag_doctor_late_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -162,6 +164,14 @@ class DoctorBreakRequest(BaseModel):
     doctor_id: str = Field(...)
     on_break: bool = Field(...)
     reason: Optional[str] = "Rest / Administrative break"
+
+
+class DoctorLateRequest(BaseModel):
+    is_late: bool = True
+    delay_minutes: int = Field(15, ge=0, le=180)
+    reason: Optional[str] = None
+    notify_patients: bool = False
+    staff_user_id: Optional[str] = None
 
 class DelayBroadcastRequest(BaseModel):
     doctor_id: str = Field(...)
@@ -1074,5 +1084,54 @@ async def generate_clinic_whatsapp_pairing_code(
                 "status": result.get("db_status"),
             },
         )
+    return result
+
+
+@router.get("/doctors/availability")
+def get_clinic_doctors_availability(
+    branch_id: Optional[str] = Query(None),
+    doctor_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 8: Dynamic DB doctor status cards, next free slots, weekly availability matrix, and KB grounding."""
+    return get_doctors_availability_db(
+        db=db,
+        tenant_id=x_tenant_id,
+        branch_id=branch_id,
+        doctor_id=doctor_id,
+    )
+
+
+@router.post("/doctors/{doctor_id}/late")
+async def flag_clinic_doctor_late(
+    doctor_id: str,
+    payload: DoctorLateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 8: Flags or clears a doctor's running-late state with optional patient WhatsApp alert & SSE broadcast."""
+    try:
+        result = flag_doctor_late_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            doctor_id=doctor_id,
+            is_late=payload.is_late,
+            delay_minutes=payload.delay_minutes,
+            reason=payload.reason,
+            notify_patients=payload.notify_patients,
+            staff_user_id=payload.staff_user_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code == "DOCTOR_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="DOCTOR_STATUS_UPDATED",
+        data=result,
+    )
     return result
 

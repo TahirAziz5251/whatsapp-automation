@@ -814,3 +814,161 @@ def test_whatsapp_pairing_code_endpoint_and_adapter_mock(client, monkeypatch):
             restore_conn.display_phone_number = orig_phone
         db.commit()
         db.close()
+
+
+def test_m8_doctors_availability_late_break_and_matrix(client):
+    from app.models.clinic import ClinicDoctor
+    from app.models.communication import TenantAuditEvent
+
+    phone = "+923009998877"
+    db = SessionLocal()
+    db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+    tariq = (
+        db.query(ClinicDoctor)
+        .filter(
+            ClinicDoctor.tenant_id == uuid.UUID(ALPHA_TENANT_ID),
+            ClinicDoctor.name.ilike("%Tariq%"),
+        )
+        .first()
+    )
+    assert tariq is not None
+    orig_break = bool(tariq.is_on_break)
+    orig_break_reason = tariq.break_reason
+    orig_late = bool(getattr(tariq, "is_late", False))
+    orig_late_mins = int(getattr(tariq, "late_minutes", 0) or 0)
+    orig_late_reason = getattr(tariq, "late_reason", None)
+    orig_late_at = getattr(tariq, "late_marked_at", None)
+
+    try:
+        # 1. Fetch overall Doctors & Availability payload
+        res = client.get(
+            "/api/v1/clinic/doctors/availability",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["total_doctors_count"] >= 3
+        names = {d["name"] for d in data["doctors"]}
+        assert "Dr. Tariq Mahmood" in names
+        assert "Dr. Ayesha Malik" in names
+        assert "Dr. Bilal Asghar" in names
+
+        # Weekly matrix must have 7 Mon..Sun columns and dynamic hours covering schedules
+        matrix = data["weekly_matrix"]
+        assert [c["day_short"] for c in matrix["columns"]] == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        assert len(matrix["rows"]) >= 1
+        hours_labels = [r["hour_label"] for r in matrix["rows"]]
+        assert "10 AM" in hours_labels
+        assert "4 PM" in hours_labels
+
+        # KB grounding documents present
+        assert len(data["kb_policy"]["documents"]) >= 1
+        assert any("OPD Clinic Timings" in d["title"] for d in data["kb_policy"]["documents"])
+
+        # 2. Doctor filter for Dr. Tariq (10 AM - 2 PM Mon-Fri; 6 PM is OFF)
+        f_res = client.get(
+            "/api/v1/clinic/doctors/availability",
+            params={"doctor_id": str(tariq.id)},
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert f_res.status_code == 200, f_res.text
+        f_matrix = f_res.json()["weekly_matrix"]
+        assert f_matrix["filter_doctor_id"] == str(tariq.id)
+        row_10am = next(r for r in f_matrix["rows"] if r["hour"] == 10)
+        mon_10am = next(c for c in row_10am["cells"] if c["day_short"] == "Mon")
+        assert mon_10am["capacity_slots"] > 0
+        assert mon_10am["load_level"] in ("LIGHT", "BUSY", "BOOKED", "BREAK")
+        row_6pm = next(r for r in f_matrix["rows"] if r["hour"] == 18)
+        mon_6pm = next(c for c in row_6pm["cells"] if c["day_short"] == "Mon")
+        assert mon_6pm["capacity_slots"] == 0
+        assert mon_6pm["load_level"] == "OFF"
+
+        # 3. Walk-in / patient booking for Dr. Tariq + Flag Late with notify_patients=True
+        w_res = client.post(
+            "/api/v1/clinic/walk-in",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "patient_phone": phone,
+                "patient_name": "M8 Delay Check Patient",
+                "doctor_id": str(tariq.id),
+                "symptoms": "Chest follow up",
+                "priority": "NORMAL",
+            },
+        )
+        assert w_res.status_code == 200, w_res.text
+
+        late_res = client.post(
+            f"/api/v1/clinic/doctors/{tariq.id}/late",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "is_late": True,
+                "delay_minutes": 30,
+                "reason": "Delayed in CCU round",
+                "notify_patients": True,
+            },
+        )
+        assert late_res.status_code == 200, late_res.text
+        l_data = late_res.json()
+        assert l_data["is_late"] is True
+        assert l_data["late_minutes"] == 30
+        assert l_data["patients_notified_count"] >= 1
+
+        avail_after_late = client.get(
+            "/api/v1/clinic/doctors/availability",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        ).json()
+        tariq_card = next(d for d in avail_after_late["doctors"] if d["id"] == str(tariq.id))
+        assert tariq_card["is_late"] is True
+        assert tariq_card["late_minutes"] == 30
+        assert tariq_card["booked_today"] >= 1
+
+        # Clear late flag
+        clr_res = client.post(
+            f"/api/v1/clinic/doctors/{tariq.id}/late",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"is_late": False, "delay_minutes": 0},
+        )
+        assert clr_res.status_code == 200
+        assert clr_res.json()["is_late"] is False
+
+        # 4. Break toggle sets BREAK + clears free_remaining/next_free_slot, then resumes
+        b_on = client.post(
+            "/api/v1/clinic/doctor/toggle-break",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": str(tariq.id), "on_break": True, "reason": "10 min break"},
+        )
+        assert b_on.status_code == 200
+        avail_break = client.get(
+            "/api/v1/clinic/doctors/availability",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        ).json()
+        tariq_break = next(d for d in avail_break["doctors"] if d["id"] == str(tariq.id))
+        assert tariq_break["duty_status"] == "BREAK"
+        assert tariq_break["free_remaining"] == 0
+        assert tariq_break["next_free_slot"] is None
+
+        b_off = client.post(
+            "/api/v1/clinic/doctor/toggle-break",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"doctor_id": str(tariq.id), "on_break": False},
+        )
+        assert b_off.status_code == 200
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, phone)
+        db.expire_all()
+        db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+        db.query(TenantAuditEvent).filter(
+            TenantAuditEvent.tenant_id == uuid.UUID(ALPHA_TENANT_ID),
+            TenantAuditEvent.resource_id == str(tariq.id),
+            TenantAuditEvent.action.in_(["DOCTOR_LATE_UPDATED", "DOCTOR_BREAK_TOGGLED"]),
+        ).delete(synchronize_session=False)
+        restore_doc = db.query(ClinicDoctor).filter(ClinicDoctor.id == tariq.id).first()
+        if restore_doc:
+            restore_doc.is_on_break = orig_break
+            restore_doc.break_reason = orig_break_reason
+            restore_doc.is_late = orig_late
+            restore_doc.late_minutes = orig_late_mins
+            restore_doc.late_reason = orig_late_reason
+            restore_doc.late_marked_at = orig_late_at
+        db.commit()
+        db.close()

@@ -55,6 +55,7 @@ export function useClinicSSE(
       "CONSULTATION_COMPLETED",
       "DELAY_BROADCASTED",
       "DOCTOR_BREAK_TOGGLED",
+      "DOCTOR_STATUS_UPDATED",
       "DOCTOR_PAGED",
       "INBOX_UPDATED",
       "PATIENT_UPDATED",
@@ -62,6 +63,7 @@ export function useClinicSSE(
       "FOLLOW_UP_TASK_ASSIGNED",
       "QUEUE_UPDATED",
       "BRANCH_UPDATED",
+      "CHANNEL_UPDATED",
     ];
 
     events.forEach((eventName) => {

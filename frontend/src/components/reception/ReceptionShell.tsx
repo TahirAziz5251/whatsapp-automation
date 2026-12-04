@@ -199,6 +199,14 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
       ? "Appointments"
       : pathname === "/reception/walk-ins"
       ? "Walk-ins & Check-in"
+      : pathname === "/reception/patients"
+      ? "Patients Directory"
+      : pathname === "/reception/inbox"
+      ? "WhatsApp Inbox"
+      : pathname === "/reception/follow-ups"
+      ? "Follow-ups"
+      : pathname === "/reception/doctors"
+      ? "Doctors & Availability"
       : "Reception Desk Console";
 
   const sidebarContent = (isMobileDrawer: boolean) => {

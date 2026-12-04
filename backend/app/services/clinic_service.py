@@ -3045,6 +3045,10 @@ def get_reception_dashboard_summary_db(
         elif d_consult:
             duty_status = "IN_CONSULTATION"
             duty_label = "In consultation"
+        elif getattr(d, "is_late", False):
+            mins = int(getattr(d, "late_minutes", 0) or 0)
+            duty_status = "LATE"
+            duty_label = f"Late +{mins} min" if mins > 0 else "Running late"
         elif d_scheds or d_apts:
             duty_status = "AVAILABLE"
             duty_label = "Available"
@@ -3066,6 +3070,10 @@ def get_reception_dashboard_summary_db(
                 "fee_pkr": float(d.fee_pkr),
                 "is_on_break": bool(getattr(d, "is_on_break", False)),
                 "break_reason": getattr(d, "break_reason", None),
+                "is_late": bool(getattr(d, "is_late", False)),
+                "late_minutes": int(getattr(d, "late_minutes", 0) or 0),
+                "late_reason": getattr(d, "late_reason", None),
+                "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
                 "duty_status": duty_status,
                 "duty_label": duty_label,
                 "active_token": (d_consult or d_called).queue_token if (d_consult or d_called) else None,
@@ -6188,4 +6196,464 @@ def request_whatsapp_pairing_code_db(
         "gateway_url": resolved_gateway,
         "db_status": conn.status,
         "status_changed": previous_status != conn.status,
+    }
+
+
+def _count_schedule_slots_in_hour(sched: ClinicDoctorSchedule, target_date: date, hour: int) -> int:
+    """Counts discrete slot start times falling within [hour:00, hour+1:00) for one schedule block."""
+    step_min = max(5, int(sched.slot_duration_minutes or 15))
+    cap = max(1, int(sched.max_patients_per_session or 40))
+    cur_dt = datetime.combine(target_date, sched.start_time)
+    end_dt = datetime.combine(target_date, sched.end_time)
+    generated = 0
+    in_hour = 0
+    while cur_dt < end_dt and generated < cap:
+        if cur_dt.hour == hour:
+            in_hour += 1
+        generated += 1
+        cur_dt += timedelta(minutes=step_min)
+    return in_hour
+
+
+def get_doctors_availability_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    doctor_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Milestone 8: Returns live DB doctor duty cards, remaining free slots, next free time,
+    Mon-Sun hourly weekly availability matrix, and Knowledge Base timing/directory grounding.
+    Zero hallucinated or static dummy metrics.
+    """
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=6)
+
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    branch_uuid = _safe_parse_uuid(branch_id) if branch_id and branch_id not in ("all", "ALL") else None
+
+    branch = None
+    if branch_uuid:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid, ClinicBranch.id == branch_uuid)
+            .first()
+        )
+    if not branch:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid)
+            .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+            .first()
+        )
+    branches_by_id = {
+        str(b.id): b
+        for b in db.query(ClinicBranch).filter(ClinicBranch.tenant_id == tenant_uuid).all()
+    }
+
+    doc_q = db.query(ClinicDoctor).filter(
+        ClinicDoctor.tenant_id == tenant_uuid,
+        ClinicDoctor.is_active == True,
+    )
+    if branch_uuid:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id.is_(None)))
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+    doctor_ids = [d.id for d in doctors]
+
+    scheds = (
+        db.query(ClinicDoctorSchedule)
+        .filter(
+            ClinicDoctorSchedule.tenant_id == tenant_uuid,
+            ClinicDoctorSchedule.is_active == True,
+            ClinicDoctorSchedule.doctor_id.in_(doctor_ids) if doctor_ids else text("1=0"),
+        )
+        .order_by(ClinicDoctorSchedule.start_time.asc())
+        .all()
+    )
+
+    week_apts = (
+        db.query(ClinicAppointment)
+        .filter(
+            ClinicAppointment.tenant_id == tenant_uuid,
+            ClinicAppointment.appointment_date >= week_start,
+            ClinicAppointment.appointment_date <= week_end,
+            ClinicAppointment.status.notin_(["CANCELLED", "NO_SHOW"]),
+            ClinicAppointment.doctor_id.in_(doctor_ids) if doctor_ids else text("1=0"),
+        )
+        .all()
+    )
+
+    today_queues = {
+        str(q.doctor_id): q
+        for q in db.query(ClinicLiveQueue)
+        .filter(
+            ClinicLiveQueue.tenant_id == tenant_uuid,
+            ClinicLiveQueue.queue_date == today,
+        )
+        .all()
+    }
+
+    day_names_ordered = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    day_abbr = {"Monday": "Mon", "Tuesday": "Tue", "Wednesday": "Wed", "Thursday": "Thu", "Friday": "Fri", "Saturday": "Sat", "Sunday": "Sun"}
+    today_weekday = today.strftime("%A").lower()
+
+    doctor_cards: List[Dict[str, Any]] = []
+    for d in doctors:
+        d_scheds = [s for s in scheds if s.doctor_id == d.id]
+        d_today_apts = [a for a in week_apts if a.doctor_id == d.id and a.appointment_date == today]
+        open_slots_today, d_today_scheds = _compute_slots_for_day(
+            db, tenant_uuid, d.id, d_scheds, today, now_local
+        )
+
+        d_consult = next((a for a in d_today_apts if a.status == "IN_CONSULTATION"), None)
+        d_called = next((a for a in d_today_apts if a.status == "CALLED"), None)
+        waiting_today = sum(1 for a in d_today_apts if a.status in ("CHECKED_IN", "CALLED"))
+        booked_today = len(d_today_apts)
+        completed_today = sum(1 for a in d_today_apts if a.status == "COMPLETED")
+        is_on_break = bool(getattr(d, "is_on_break", False))
+        is_late = bool(getattr(d, "is_late", False))
+        late_minutes = int(getattr(d, "late_minutes", 0) or 0)
+
+        if is_on_break:
+            duty_status = "BREAK"
+            duty_label = f"Break ({d.break_reason})" if d.break_reason else "On break"
+        elif d_consult:
+            duty_status = "IN_CONSULTATION"
+            duty_label = "In consultation"
+        elif is_late:
+            duty_status = "LATE"
+            duty_label = f"Late +{late_minutes} min" if late_minutes > 0 else "Running late"
+        elif d_today_scheds or d_today_apts:
+            duty_status = "AVAILABLE"
+            duty_label = "Available"
+        else:
+            duty_status = "OFF_TODAY"
+            duty_label = "Off today"
+
+        sched_win = "Off today"
+        if d_today_scheds:
+            first_start = min(s.start_time for s in d_today_scheds)
+            last_end = max(s.end_time for s in d_today_scheds)
+            sched_win = f"{first_start.strftime('%I:%M %p')} - {last_end.strftime('%I:%M %p')}"
+
+        weekly_days: List[Dict[str, Any]] = []
+        seen_day_order = {dn.lower(): idx for idx, dn in enumerate(day_names_ordered)}
+        for s in sorted(d_scheds, key=lambda x: (seen_day_order.get((x.day_of_week or "").strip().lower(), 99), x.start_time)):
+            dn = (s.day_of_week or "").strip().capitalize()
+            weekly_days.append(
+                {
+                    "day": dn,
+                    "day_short": day_abbr.get(dn, dn[:3]),
+                    "window": f"{s.start_time.strftime('%I:%M %p')} - {s.end_time.strftime('%I:%M %p')}",
+                    "slot_minutes": int(s.slot_duration_minutes or 15),
+                }
+            )
+
+        doc_branch = branches_by_id.get(str(d.branch_id)) if d.branch_id else branch
+        q_row = today_queues.get(str(d.id))
+        doctor_cards.append(
+            {
+                "id": str(d.id),
+                "name": d.name,
+                "specialty": d.specialty,
+                "qualification": d.qualification or "",
+                "room_number": d.room_number or "Cabin",
+                "fee_pkr": float(d.fee_pkr or 0),
+                "branch_id": str(d.branch_id) if d.branch_id else (str(branch.id) if branch else None),
+                "branch_code": doc_branch.code if doc_branch else "OPD",
+                "branch_color": doc_branch.color_hex if doc_branch else "#34D399",
+                "duty_status": duty_status,
+                "duty_label": duty_label,
+                "is_on_break": is_on_break,
+                "break_reason": getattr(d, "break_reason", None),
+                "is_late": is_late,
+                "late_minutes": late_minutes,
+                "late_reason": getattr(d, "late_reason", None),
+                "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
+                "booked_today": booked_today,
+                "free_remaining": 0 if is_on_break else len(open_slots_today),
+                "open_slots_unpaused": len(open_slots_today),
+                "next_free_slot": None if is_on_break else (open_slots_today[0] if open_slots_today else None),
+                "waiting_today": waiting_today,
+                "completed_today": completed_today,
+                "active_token": (d_consult or d_called).queue_token if (d_consult or d_called) else (q_row.current_serving_token if q_row else None),
+                "schedule_window": sched_win,
+                "scheduled_today": bool(d_today_scheds),
+                "weekly_days": weekly_days,
+            }
+        )
+
+    # Filter doctors for weekly heatmap if doctor_id query filter is provided
+    filter_doc_uuid = _safe_parse_uuid(doctor_id) if doctor_id else None
+    matrix_doctors = [d for d in doctors if not filter_doc_uuid or d.id == filter_doc_uuid]
+    matrix_doc_ids = {d.id for d in matrix_doctors}
+    matrix_doc_by_id = {d.id: d for d in matrix_doctors}
+
+    # Dynamic hour rows derived from ALL active schedules (keeps rows aligned across doctor filter pills)
+    hours_set = set()
+    for s in scheds:
+        start_h = s.start_time.hour
+        end_h = s.end_time.hour if s.end_time.minute > 0 else max(s.start_time.hour, s.end_time.hour - 1)
+        for h in range(start_h, end_h + 1):
+            hours_set.add(h)
+    for a in week_apts:
+        if a.slot_time:
+            hours_set.add(a.slot_time.hour)
+    sorted_hours = sorted(hours_set) if hours_set else list(range(9, 18))
+
+    columns = []
+    for idx, dn in enumerate(day_names_ordered):
+        col_date = week_start + timedelta(days=idx)
+        columns.append(
+            {
+                "day_index": idx,
+                "day_name": dn,
+                "day_short": day_abbr[dn],
+                "date": col_date.isoformat(),
+                "date_label": col_date.strftime("%d %b"),
+                "is_today": col_date == today,
+            }
+        )
+
+    rows = []
+    for hour in sorted_hours:
+        hour_label = datetime.combine(today, time(hour=hour, minute=0)).strftime("%I %p").lstrip("0")
+        cells = []
+        for col in columns:
+            col_date = date.fromisoformat(col["date"])
+            dn_lower = col["day_name"].lower()
+            matching_scheds = [
+                s
+                for s in scheds
+                if s.doctor_id in matrix_doc_ids
+                and (s.day_of_week or "").strip().lower() == dn_lower
+                and _count_schedule_slots_in_hour(s, col_date, hour) > 0
+            ]
+            col_hour_apts = [
+                a
+                for a in week_apts
+                if a.doctor_id in matrix_doc_ids
+                and a.appointment_date == col_date
+                and a.slot_time
+                and a.slot_time.hour == hour
+            ]
+
+            doc_breakdown = []
+            total_capacity = 0
+            all_on_break_today = col["is_today"] and len(matching_scheds) > 0
+            seen_docs_in_cell = set()
+            for s in matching_scheds:
+                cap_h = _count_schedule_slots_in_hour(s, col_date, hour)
+                total_capacity += cap_h
+                doc_obj = matrix_doc_by_id.get(s.doctor_id)
+                if not doc_obj:
+                    continue
+                if not bool(getattr(doc_obj, "is_on_break", False)):
+                    all_on_break_today = False
+                if doc_obj.id not in seen_docs_in_cell:
+                    seen_docs_in_cell.add(doc_obj.id)
+                    doc_booked = sum(1 for a in col_hour_apts if a.doctor_id == doc_obj.id)
+                    doc_breakdown.append(
+                        {
+                            "doctor_id": str(doc_obj.id),
+                            "doctor_name": doc_obj.name,
+                            "specialty": doc_obj.specialty,
+                            "room_number": doc_obj.room_number or "Cabin",
+                            "booked_count": doc_booked,
+                            "capacity_slots": cap_h,
+                            "is_on_break": bool(getattr(doc_obj, "is_on_break", False)) if col["is_today"] else False,
+                            "is_late": bool(getattr(doc_obj, "is_late", False)) if col["is_today"] else False,
+                        }
+                    )
+
+            booked_count = len(col_hour_apts)
+            if total_capacity == 0 and booked_count == 0:
+                load_level = "OFF"
+                cell_label = "Off"
+            elif all_on_break_today:
+                load_level = "BREAK"
+                cell_label = "Break"
+            else:
+                pct = booked_count / max(1, total_capacity)
+                if pct >= 0.75:
+                    load_level = "BOOKED"
+                    cell_label = "Booked"
+                elif pct >= 0.35 or (booked_count >= 1 and total_capacity <= 2):
+                    load_level = "BUSY"
+                    cell_label = "Busy"
+                else:
+                    load_level = "LIGHT"
+                    cell_label = "Light"
+
+            cells.append(
+                {
+                    "day_short": col["day_short"],
+                    "day_name": col["day_name"],
+                    "date": col["date"],
+                    "hour": hour,
+                    "hour_label": hour_label,
+                    "load_level": load_level,
+                    "label": cell_label,
+                    "booked_count": booked_count,
+                    "capacity_slots": total_capacity,
+                    "doctors": doc_breakdown,
+                }
+            )
+        rows.append({"hour": hour, "hour_label": hour_label, "cells": cells})
+
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+    t_settings = (tenant.settings or {}) if tenant else {}
+    active_on_duty_count = sum(
+        1 for dc in doctor_cards if dc["duty_status"] in ("AVAILABLE", "IN_CONSULTATION", "LATE")
+    )
+
+    return {
+        "date": today.isoformat(),
+        "date_label": now_local.strftime("%a, %d %b %Y"),
+        "week_range_label": f"{week_start.strftime('%d %b')} - {week_end.strftime('%d %b %Y')}",
+        "branch": {
+            "id": str(branch.id) if branch else None,
+            "name": branch.name if branch else "Main Branch",
+            "code": branch.code if branch else "OPD",
+            "hours_label": branch.hours_label if branch else "09:00 AM - 08:00 PM",
+        },
+        "active_on_duty_count": active_on_duty_count,
+        "total_doctors_count": len(doctor_cards),
+        "doctors": doctor_cards,
+        "weekly_matrix": {
+            "filter_doctor_id": str(filter_doc_uuid) if filter_doc_uuid else None,
+            "columns": columns,
+            "rows": rows,
+        },
+        "kb_policy": {
+            "arrival_minutes": int(t_settings.get("arrival_minutes") or 15),
+            "cancellation_window_hours": int(t_settings.get("cancellation_window_hours") or 2),
+            "documents": [
+                {"id": kd["id"], "title": kd["title"], "doc_type": kd["doc_type"], "content": kd["content"]}
+                for kd in kb_docs
+            ],
+        },
+    }
+
+
+def flag_doctor_late_db(
+    db: Session,
+    tenant_id: str,
+    doctor_id: str,
+    is_late: bool = True,
+    delay_minutes: int = 15,
+    reason: Optional[str] = None,
+    notify_patients: bool = False,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reception Desk: Flags or clears a doctor's running-late state with optional WhatsApp alert & audit trail."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+
+    doc_uuid = _safe_parse_uuid(doctor_id)
+    if not doc_uuid:
+        raise ValueError("INVALID_DOCTOR_ID")
+    doctor = (
+        db.query(ClinicDoctor)
+        .filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.id == doc_uuid)
+        .first()
+    )
+    if not doctor:
+        raise ValueError("DOCTOR_NOT_FOUND")
+
+    clean_mins = max(5, min(180, int(delay_minutes or 15))) if is_late else 0
+    clean_reason = (reason or "").strip()[:250] or ("Running late" if is_late else None)
+
+    doctor.is_late = bool(is_late)
+    doctor.late_minutes = clean_mins
+    doctor.late_reason = clean_reason if is_late else None
+    doctor.late_marked_at = datetime.now(timezone.utc) if is_late else None
+    doctor.updated_at = datetime.now(timezone.utc)
+
+    notified_count = 0
+    if is_late and notify_patients:
+        _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+        today = now_local.date()
+        active_apts = (
+            db.query(ClinicAppointment, PlatformContact)
+            .join(
+                PlatformContact,
+                (ClinicAppointment.tenant_id == PlatformContact.tenant_id)
+                & (ClinicAppointment.contact_id == PlatformContact.id),
+            )
+            .filter(
+                ClinicAppointment.tenant_id == tenant_uuid,
+                ClinicAppointment.doctor_id == doctor.id,
+                ClinicAppointment.appointment_date == today,
+                ClinicAppointment.status.in_(["BOOKED", "CONFIRMED", "CHECKED_IN"]),
+            )
+            .all()
+        )
+        from sqlalchemy import case
+        from app.models.tenant import ChannelConnection
+        from app.models.communication import TenantOutboxMessage
+
+        priority_order = case((ChannelConnection.phone_number_id == "alpha-clinic", 0), else_=1)
+        conn = (
+            db.query(ChannelConnection)
+            .filter(
+                ChannelConnection.tenant_id == tenant_uuid,
+                ChannelConnection.status == "CONNECTED",
+            )
+            .order_by(priority_order, ChannelConnection.created_at.asc())
+            .first()
+        )
+        if conn:
+            for apt, contact in active_apts:
+                if (getattr(contact, "consent_status", "OPTED_IN") or "OPTED_IN") == "OPTED_OUT":
+                    continue
+                p_name = (contact.full_name or contact.push_name or "Patient").strip()
+                msg_text = (
+                    f"Assalam-o-Alaikum *{p_name}*,\n"
+                    f"*{doctor.name}* is experiencing a delay of approximately *{clean_mins} minutes* ({clean_reason}).\n"
+                    f"Your Token Number is *{apt.queue_token}*. Thank you for your patience."
+                )
+                outbox = TenantOutboxMessage(
+                    tenant_id=tenant_uuid,
+                    channel_connection_id=conn.id,
+                    recipient_phone=contact.customer_phone,
+                    message_type="text",
+                    payload={"text": msg_text, "delay_alert": True, "doctor_id": str(doctor.id)},
+                    status="PENDING",
+                )
+                db.add(outbox)
+                notified_count += 1
+
+    from app.models.communication import TenantAuditEvent
+    audit = TenantAuditEvent(
+        tenant_id=tenant_uuid,
+        actor_type="STAFF" if staff_user_id else "SYSTEM",
+        actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+        action="DOCTOR_LATE_UPDATED",
+        resource_type="clinic_doctor",
+        resource_id=str(doctor.id),
+        details={
+            "doctor_name": doctor.name,
+            "is_late": bool(is_late),
+            "late_minutes": clean_mins,
+            "reason": clean_reason,
+            "notify_patients": bool(notify_patients),
+            "patients_notified_count": notified_count,
+        },
+    )
+    db.add(audit)
+    db.commit()
+
+    return {
+        "status": "SUCCESS",
+        "doctor_id": str(doctor.id),
+        "doctor_name": doctor.name,
+        "is_late": bool(doctor.is_late),
+        "late_minutes": int(doctor.late_minutes or 0),
+        "late_reason": doctor.late_reason,
+        "patients_notified_count": notified_count,
     }

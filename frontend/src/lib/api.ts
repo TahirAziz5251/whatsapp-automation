@@ -406,6 +406,34 @@ export const clinicApi = {
   toggleDoctorBreak: (doctorId: string, onBreak: boolean, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/doctor/toggle-break", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, on_break: onBreak, reason }) }, tenantId),
 
+  getDoctorsAvailability: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { branch_id?: string | null; doctor_id?: string | null }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.doctor_id) q.set("doctor_id", params.doctor_id);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/doctors/availability${qs}`, { method: "GET" }, tenantId);
+  },
+
+  flagDoctorLate: (
+    doctorId: string,
+    payload: {
+      is_late: boolean;
+      delay_minutes?: number;
+      reason?: string | null;
+      notify_patients?: boolean;
+      staff_user_id?: string | null;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/doctors/${encodeURIComponent(doctorId)}/late`,
+      { method: "POST", body: JSON.stringify(payload) },
+      tenantId
+    ),
+
   broadcastDelay: (doctorId: string, delayMinutes: number, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/queue/delay-broadcast", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, delay_minutes: delayMinutes, reason }) }, tenantId),
 
