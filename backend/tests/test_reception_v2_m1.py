@@ -643,3 +643,174 @@ def test_m7_followups_tasks_noshows_whatsapp_outreach_and_badge_sync():
         assert blocked_res.status_code == 400
     finally:
         _cleanup_phone_records(ALPHA_TENANT_ID, phone)
+
+
+def test_whatsapp_pairing_code_endpoint_and_adapter_mock(client, monkeypatch):
+    from app.adapters.evolution import EvolutionGoAdapter
+    from app.models.communication import TenantAuditEvent
+    from app.models.tenant import ChannelConnection
+
+    db = SessionLocal()
+    conn = (
+        db.query(ChannelConnection)
+        .filter(
+            ChannelConnection.tenant_id == uuid.UUID(ALPHA_TENANT_ID),
+            ChannelConnection.channel_type == "EVOLUTION_GO",
+            ChannelConnection.phone_number_id == "alpha-clinic",
+        )
+        .first()
+    )
+    assert conn is not None, "Expected alpha-clinic ChannelConnection for alpha tenant"
+    orig_status = conn.status
+    orig_phone = conn.display_phone_number
+    created_audit_ids = []
+
+    try:
+        # 1. Mocked live status endpoint
+        monkeypatch.setattr(
+            EvolutionGoAdapter,
+            "get_instance_overview",
+            lambda self: {
+                "found": True,
+                "online": True,
+                "id": "mock-id",
+                "name": self.instance_name,
+                "connected": False,
+                "jid": "923127118485:68@s.whatsapp.net",
+                "disconnect_reason": "Reconnecting",
+                "webhook": "http://backend:8000/api/v1/channels/whatsapp/evolution",
+                "events": "MESSAGE",
+            },
+        )
+        monkeypatch.setattr(
+            EvolutionGoAdapter,
+            "get_connection_status",
+            lambda self: {
+                "online": True,
+                "connected": False,
+                "logged_in": False,
+                "status_code": 200,
+                "data": {"Connected": False, "LoggedIn": False},
+            },
+        )
+
+        st_res = client.get(
+            "/api/v1/clinic/whatsapp/status",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert st_res.status_code == 200, st_res.text
+        st_data = st_res.json()
+        assert st_data["found"] is True
+        assert st_data["instance_name"] == conn.phone_number_id
+        assert st_data["online"] is True
+        assert st_data["connected"] is False
+        assert st_data["db_status"] == "DISCONNECTED"
+
+        # 2. Test EvolutionGoAdapter.request_pairing_code HTTP sequence directly (mocked httpx.Client)
+        calls = []
+
+        class _FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self.is_success = 200 <= status_code < 300
+                self._payload = payload
+                self.text = str(payload)
+
+            def json(self):
+                return self._payload
+
+        class _FakeHttpxClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def delete(self, url, **kwargs):
+                calls.append(("DELETE", url, kwargs.get("json")))
+                if url.endswith("/instance/logout"):
+                    return _FakeResp(200, {"message": "success"})
+                return _FakeResp(404, {})
+
+            def get(self, url, **kwargs):
+                calls.append(("GET", url, kwargs.get("json")))
+                if url.endswith("/instance/status"):
+                    return _FakeResp(200, {"data": {"Connected": False, "LoggedIn": False}})
+                return _FakeResp(404, {})
+
+            def post(self, url, **kwargs):
+                calls.append(("POST", url, kwargs.get("json")))
+                if url.endswith("/instance/connect"):
+                    return _FakeResp(200, {"message": "success"})
+                if url.endswith("/instance/pair"):
+                    return _FakeResp(200, {"message": "success", "data": {"PairingCode": "ABCD-1234"}})
+                return _FakeResp(404, {})
+
+        monkeypatch.setattr("app.adapters.evolution.httpx.Client", _FakeHttpxClient)
+        monkeypatch.setattr("app.adapters.evolution.time.sleep", lambda _s: None)
+        monkeypatch.setattr(EvolutionGoAdapter, "get_instance_token", lambda self: "mock-inst-token")
+
+        adapter = EvolutionGoAdapter(instance_name="alpha-clinic", api_url="http://mock-evo:4000")
+        pair_out = adapter.request_pairing_code(
+            phone_number="+92 312-7118485",
+            subscribe=["MESSAGE"],
+            reset_stale_session=True,
+        )
+        assert pair_out["success"] is True
+        assert pair_out["pairing_code"] == "ABCD-1234"
+        assert pair_out["phone"] == "+923127118485"
+        assert [c[1].rsplit("/", 1)[-1] for c in calls] == ["logout", "status", "connect", "pair"]
+
+        # 3. Test POST /api/v1/clinic/whatsapp/pair-code endpoint
+        monkeypatch.setattr(
+            EvolutionGoAdapter,
+            "request_pairing_code",
+            lambda self, phone_number, subscribe=None, webhook_url=None, reset_stale_session=False: {
+                "success": True,
+                "already_connected": False,
+                "instance_name": self.instance_name,
+                "phone": phone_number,
+                "pairing_code": "WXYZ-5678",
+            },
+        )
+        pair_res = client.post(
+            "/api/v1/clinic/whatsapp/pair-code",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "phone_number": orig_phone or "+923127118485",
+                "gateway_url": "http://192.168.1.31:4000",
+                "reset_stale_session": True,
+            },
+        )
+        assert pair_res.status_code == 200, pair_res.text
+        pdata = pair_res.json()
+        assert pdata["success"] is True
+        assert pdata["pairing_code"] == "WXYZ-5678"
+        assert pdata["instance_name"] == "alpha-clinic"
+        assert pdata["db_status"] == "PENDING_ONBOARDING"
+
+        created_audit_ids = [
+            row.id
+            for row in db.query(TenantAuditEvent)
+            .filter(
+                TenantAuditEvent.tenant_id == uuid.UUID(ALPHA_TENANT_ID),
+                TenantAuditEvent.action == "WHATSAPP_PAIRING_CODE_REQUESTED",
+                TenantAuditEvent.resource_id == str(conn.id),
+            )
+            .all()
+        ]
+    finally:
+        db.expire_all()
+        if created_audit_ids:
+            db.query(TenantAuditEvent).filter(TenantAuditEvent.id.in_(created_audit_ids)).delete(
+                synchronize_session=False
+            )
+        restore_conn = db.query(ChannelConnection).filter(ChannelConnection.id == conn.id).first()
+        if restore_conn:
+            restore_conn.status = orig_status
+            restore_conn.display_phone_number = orig_phone
+        db.commit()
+        db.close()

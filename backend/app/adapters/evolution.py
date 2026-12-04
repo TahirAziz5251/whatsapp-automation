@@ -605,10 +605,121 @@ class EvolutionGoAdapter(BaseChannelAdapter):
         try:
             with httpx.Client(timeout=5.0) as client:
                 resp = client.get(url, headers=headers)
+                payload = resp.json() if resp.is_success else None
+                inner = (payload or {}).get("data") if isinstance(payload, dict) else {}
+                connected = bool(inner.get("Connected")) and bool(inner.get("LoggedIn"))
                 return {
                     "online": resp.is_success,
+                    "connected": connected,
+                    "logged_in": bool(inner.get("LoggedIn")),
                     "status_code": resp.status_code,
-                    "data": resp.json() if resp.is_success else None
+                    "data": payload,
                 }
         except Exception as e:
-            return {"online": False, "error": str(e)}
+            return {"online": False, "connected": False, "logged_in": False, "error": str(e)}
+
+    def get_instance_overview(self) -> Dict[str, Any]:
+        """Fetches instance metadata (connected, jid, disconnect_reason, webhook) from /instance/all."""
+        url = f"{self.api_url}/instance/all"
+        headers = {"apikey": self.api_key}
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(url, headers=headers)
+                if not resp.is_success:
+                    return {"found": False, "online": False, "status_code": resp.status_code}
+                instances = resp.json().get("data") or []
+                for inst in instances:
+                    if inst.get("name") == self.instance_name:
+                        if inst.get("token"):
+                            self._cached_instance_token = inst.get("token")
+                        return {
+                            "found": True,
+                            "online": True,
+                            "id": inst.get("id"),
+                            "name": inst.get("name"),
+                            "connected": bool(inst.get("connected")),
+                            "jid": inst.get("jid") or "",
+                            "disconnect_reason": inst.get("disconnect_reason") or "",
+                            "webhook": inst.get("webhook") or "",
+                            "events": inst.get("events") or "",
+                        }
+                return {"found": False, "online": True}
+        except Exception as e:
+            return {"found": False, "online": False, "error": str(e)}
+
+    def request_pairing_code(
+        self,
+        phone_number: str,
+        subscribe: Optional[list] = None,
+        webhook_url: Optional[str] = None,
+        reset_stale_session: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Generates an 8-digit WhatsApp pairing code via Evolution GO POST /instance/pair
+        so instances that cannot scan/load QR codes can link directly via phone number.
+        """
+        clean_digits = re.sub(r"[^0-9]", "", str(phone_number or ""))
+        if len(clean_digits) < 7 or len(clean_digits) > 16:
+            return {
+                "success": False,
+                "error": "Enter a valid WhatsApp phone number with country code (e.g. 923127118485).",
+            }
+
+        token = self.get_instance_token()
+        headers = {"apikey": token, "Content-Type": "application/json"}
+        subs = subscribe or ["MESSAGE"]
+
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                if reset_stale_session:
+                    try:
+                        client.delete(f"{self.api_url}/instance/logout", headers={"apikey": token})
+                        time.sleep(1.0)
+                    except Exception as log_err:
+                        logger.warning(f"Optional logout before pairing skipped: {log_err}")
+
+                status_resp = client.get(f"{self.api_url}/instance/status", headers={"apikey": token})
+                status_data = (status_resp.json().get("data") or {}) if status_resp.is_success else {}
+                if status_data.get("Connected") and status_data.get("LoggedIn"):
+                    return {
+                        "success": False,
+                        "already_connected": True,
+                        "error": f"Instance '{self.instance_name}' is already connected and logged in.",
+                    }
+
+                if not status_data.get("Connected"):
+                    connect_body: Dict[str, Any] = {"subscribe": subs}
+                    if webhook_url:
+                        connect_body["webhookUrl"] = webhook_url
+                    client.post(f"{self.api_url}/instance/connect", json=connect_body, headers=headers)
+                    time.sleep(1.2)
+
+                pair_body = {"phone": clean_digits, "subscribe": subs}
+                pair_resp = client.post(f"{self.api_url}/instance/pair", json=pair_body, headers=headers)
+                if pair_resp.is_success:
+                    raw = pair_resp.json() or {}
+                    data_obj = raw.get("data") or {}
+                    code = str(data_obj.get("PairingCode") or data_obj.get("pairingCode") or "").strip()
+                    if code:
+                        return {
+                            "success": True,
+                            "instance_name": self.instance_name,
+                            "phone": f"+{clean_digits}",
+                            "pairing_code": code,
+                        }
+                    return {"success": False, "error": f"Unexpected Evolution response: {raw}"}
+
+                err_txt = pair_resp.text
+                try:
+                    err_json = pair_resp.json()
+                    err_txt = str(err_json.get("error") or err_json.get("message") or err_txt)
+                except Exception:
+                    pass
+                return {
+                    "success": False,
+                    "status_code": pair_resp.status_code,
+                    "error": err_txt,
+                }
+        except Exception as e:
+            logger.error(f"Evolution pairing request failed ({self.api_url}): {e}")
+            return {"success": False, "error": str(e)}

@@ -30,6 +30,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useBranchContext } from "@/context/BranchContext";
+import WhatsAppConnectModal from "@/components/reception/WhatsAppConnectModal";
 
 interface NavItem {
   label: string;
@@ -120,17 +121,20 @@ function getInitials(name?: string | null): string {
 export default function ReceptionShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const {
+    tenantId,
     context,
     summary,
     sseConnected,
     globalSearch,
     setGlobalSearch,
     setBranch,
+    refreshAll,
   } = useBranchContext();
 
   const [collapsed, setCollapsed] = useState<boolean>(false);
   const [mobileOpen, setMobileOpen] = useState<boolean>(false);
   const [switcherOpen, setSwitcherOpen] = useState<boolean>(false);
+  const [waModalOpen, setWaModalOpen] = useState<boolean>(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Respect saved collapse preference & compact desktop (1024-1279px) default
@@ -171,6 +175,7 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
       } else if (e.key === "Escape") {
         setSwitcherOpen(false);
         setMobileOpen(false);
+        setWaModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -393,7 +398,12 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
         <div className="p-2.5 border-t border-gt-sidebar-line bg-[#072c2b]/70 space-y-2">
           {!isIconOnly ? (
             <>
-              <div className="flex items-center justify-between px-2 text-[11px] font-medium text-gt-sidebar-muted">
+              <button
+                type="button"
+                onClick={() => setWaModalOpen(true)}
+                title="Manage WhatsApp connection & 8-digit pairing code"
+                className="w-full flex items-center justify-between px-2 py-1 rounded-md text-[11px] font-medium text-gt-sidebar-muted hover:text-white hover:bg-gt-sidebar-active transition-colors"
+              >
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
@@ -405,7 +415,10 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                     {conn ? conn.status.toLowerCase() : "unconfigured"}
                   </span>
                 </div>
-              </div>
+                <span className="text-[10px] text-gt-sidebar-accent underline-offset-2 hover:underline shrink-0">
+                  {isWhatsAppConnected ? "Status" : "Pair"}
+                </span>
+              </button>
 
               <div className="flex items-center justify-between px-2 py-1.5 bg-gt-sidebar rounded-md border border-gt-sidebar-line text-[12px]">
                 <span className="text-gt-sidebar-text">AI Auto-Reply</span>
@@ -422,12 +435,18 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
             </>
           ) : (
             <div className="flex flex-col items-center gap-1.5 py-1">
-              <span
-                title={`WhatsApp ${conn?.status || "unconfigured"}`}
-                className={`w-2 h-2 rounded-full ${
-                  isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
-                }`}
-              />
+              <button
+                type="button"
+                onClick={() => setWaModalOpen(true)}
+                title={`WhatsApp ${conn?.status || "unconfigured"} — click to pair`}
+                className="p-1 rounded hover:bg-gt-sidebar-active"
+              >
+                <span
+                  className={`block w-2 h-2 rounded-full ${
+                    isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
+                  }`}
+                />
+              </button>
             </div>
           )}
 
@@ -637,7 +656,12 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
 
             <div className="flex items-center gap-2.5">
               {conn ? (
-                <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setWaModalOpen(true)}
+                  className="flex items-center gap-1.5 px-2 py-0.5 rounded-md hover:bg-gt-surface transition-colors"
+                  title="Inspect WhatsApp status or connect via 8-digit pairing code"
+                >
                   <MessageCircle
                     className={`w-3.5 h-3.5 ${
                       isWhatsAppConnected ? "text-gt-success" : "text-gt-danger"
@@ -655,11 +679,20 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   >
                     {conn.status}
                   </span>
-                </div>
+                  {!isWhatsAppConnected && (
+                    <span className="text-[10.5px] font-semibold text-gt-primary underline underline-offset-2 hidden sm:inline">
+                      8-Digit Pair
+                    </span>
+                  )}
+                </button>
               ) : (
-                <span className="text-[11px] text-gt-warn font-medium">
+                <button
+                  type="button"
+                  onClick={() => setWaModalOpen(true)}
+                  className="text-[11px] text-gt-warn font-medium hover:underline"
+                >
                   WhatsApp channel not linked
-                </span>
+                </button>
               )}
               {multiBranchEnabled && (
                 <kbd className="hidden lg:inline px-1.5 py-0.5 text-[10px] font-mono text-gt-muted bg-gt-surface rounded border border-gt-line">
@@ -706,6 +739,16 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
           })}
         </nav>
       </div>
+
+      <WhatsAppConnectModal
+        open={waModalOpen}
+        onClose={() => setWaModalOpen(false)}
+        tenantId={tenantId}
+        branchId={branch?.id}
+        onStatusChanged={() => {
+          refreshAll();
+        }}
+      />
     </div>
   );
 }

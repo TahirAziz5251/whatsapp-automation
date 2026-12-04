@@ -352,6 +352,33 @@ export const clinicApi = {
       tenantId
     ),
 
+  getWhatsAppStatus: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: { branch_id?: string | null; gateway_url?: string | null }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.gateway_url) q.set("gateway_url", params.gateway_url);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/whatsapp/status${qs}`, { method: "GET" }, tenantId);
+  },
+
+  requestWhatsAppPairingCode: (
+    payload: {
+      phone_number?: string | null;
+      branch_id?: string | null;
+      gateway_url?: string | null;
+      reset_stale_session?: boolean;
+      staff_user_id?: string | null;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      "/clinic/whatsapp/pair-code",
+      { method: "POST", body: JSON.stringify(payload) },
+      tenantId
+    ),
+
   callNext: (doctorId: string, tenantId: string = DEFAULT_TENANT_ID, appointmentId?: string) =>
     fetchFromApi("/clinic/doctor/call-next", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, appointment_id: appointmentId || null }) }, tenantId),
 

@@ -49,6 +49,8 @@ from app.services.clinic_service import (
     update_followup_status_db,
     send_followup_whatsapp_db,
     create_followup_task_for_contact_db,
+    get_whatsapp_channel_status_db,
+    request_whatsapp_pairing_code_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -132,6 +134,19 @@ class FollowUpStatusUpdateRequest(BaseModel):
 
 class FollowUpSendWhatsappRequest(BaseModel):
     message: str = Field(..., min_length=2, max_length=1500)
+    staff_user_id: Optional[str] = None
+
+class WhatsAppPairCodeRequest(BaseModel):
+    phone_number: Optional[str] = Field(
+        None,
+        description="WhatsApp phone number in international format without spaces (e.g. 923127118485). Defaults to branch channel phone.",
+    )
+    branch_id: Optional[str] = None
+    gateway_url: Optional[str] = Field(
+        None,
+        description="Optional Evolution GO base URL override (e.g. http://192.168.1.31:4000).",
+    )
+    reset_stale_session: bool = False
     staff_user_id: Optional[str] = None
 
 class ConsultationActionRequest(BaseModel):
@@ -1001,4 +1016,63 @@ def get_owner_executive_analytics(
         start_date_str=start_date,
         end_date_str=end_date
     )
+
+
+@router.get("/whatsapp/status")
+def get_clinic_whatsapp_status(
+    branch_id: Optional[str] = Query(None),
+    gateway_url: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Live Evolution GO WhatsApp instance status and DB channel binding."""
+    try:
+        return get_whatsapp_channel_status_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            branch_id=branch_id,
+            gateway_url=gateway_url,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code in ("TENANT_NOT_FOUND", "WHATSAPP_CHANNEL_NOT_FOUND"):
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+
+@router.post("/whatsapp/pair-code")
+async def generate_clinic_whatsapp_pairing_code(
+    payload: WhatsAppPairCodeRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Requests an 8-digit WhatsApp Link-with-Phone-Number pairing code from Evolution GO."""
+    try:
+        result = request_whatsapp_pairing_code_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            branch_id=payload.branch_id,
+            phone_number=payload.phone_number,
+            gateway_url=payload.gateway_url,
+            reset_stale_session=payload.reset_stale_session,
+            staff_user_id=payload.staff_user_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code in ("TENANT_NOT_FOUND", "WHATSAPP_CHANNEL_NOT_FOUND"):
+            raise HTTPException(status_code=404, detail=code)
+        if code in ("INVALID_WHATSAPP_PHONE", "INVALID_GATEWAY_URL"):
+            raise HTTPException(status_code=400, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+    if result.get("status_changed"):
+        await broadcaster.broadcast(
+            tenant_id=x_tenant_id,
+            event_type="CHANNEL_UPDATED",
+            data={
+                "instance_name": result.get("instance_name"),
+                "status": result.get("db_status"),
+            },
+        )
+    return result
 

@@ -5942,3 +5942,250 @@ def create_followup_task_for_contact_db(
         "appointment_id": str(apt.id),
         "follow_up_task": apt.follow_up_task,
     }
+
+
+def _resolve_clinic_whatsapp_channel(
+    db: Session,
+    tenant_id: Optional[str] = None,
+    branch_id: Optional[str] = None,
+) -> tuple[Optional[PlatformTenant], Optional[ClinicBranch], Optional[ChannelConnection]]:
+    tenant_query = db.query(PlatformTenant)
+    tenant = (
+        tenant_query.filter(PlatformTenant.id == uuid.UUID(str(tenant_id))).first()
+        if tenant_id
+        else tenant_query.first()
+    )
+    if not tenant:
+        return None, None, None
+
+    branch = None
+    if branch_id:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(
+                ClinicBranch.id == uuid.UUID(str(branch_id)),
+                ClinicBranch.tenant_id == tenant.id,
+            )
+            .first()
+        )
+    if not branch:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant.id)
+            .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+            .first()
+        )
+
+    from sqlalchemy import case
+
+    priority_order = case((ChannelConnection.phone_number_id == "alpha-clinic", 0), else_=1)
+    conn = None
+    if branch:
+        conn = (
+            db.query(ChannelConnection)
+            .filter(
+                ChannelConnection.tenant_id == tenant.id,
+                ChannelConnection.branch_id == branch.id,
+                ChannelConnection.channel_type == "EVOLUTION_GO",
+            )
+            .order_by(priority_order, ChannelConnection.created_at.desc())
+            .first()
+        )
+    if not conn:
+        conn = (
+            db.query(ChannelConnection)
+            .filter(
+                ChannelConnection.tenant_id == tenant.id,
+                ChannelConnection.channel_type == "EVOLUTION_GO",
+            )
+            .order_by(priority_order, ChannelConnection.created_at.desc())
+            .first()
+        )
+    return tenant, branch, conn
+
+
+def _sanitize_gateway_url(gateway_url: Optional[str]) -> Optional[str]:
+    if not gateway_url or not str(gateway_url).strip():
+        return None
+    raw = str(gateway_url).strip().rstrip("/")
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("INVALID_GATEWAY_URL")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def get_whatsapp_channel_status_db(
+    db: Session,
+    tenant_id: Optional[str] = None,
+    branch_id: Optional[str] = None,
+    gateway_url: Optional[str] = None,
+) -> dict[str, Any]:
+    from app.adapters.evolution import EvolutionGoAdapter
+    from app.core.config import settings
+
+    tenant, branch, conn = _resolve_clinic_whatsapp_channel(
+        db, tenant_id=tenant_id, branch_id=branch_id
+    )
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+    if not conn:
+        return {
+            "found": False,
+            "instance_name": None,
+            "db_status": "UNLINKED",
+            "phone": None,
+            "masked_phone": None,
+            "gateway_url": _sanitize_gateway_url(gateway_url) or settings.EVOLUTION_API_URL,
+            "online": False,
+            "connected": False,
+            "logged_in": False,
+            "jid": None,
+            "disconnect_reason": "Channel not linked",
+            "webhook": None,
+        }
+
+    resolved_gateway = _sanitize_gateway_url(gateway_url) or settings.EVOLUTION_API_URL
+    adapter = EvolutionGoAdapter(
+        instance_name=conn.phone_number_id,
+        api_url=resolved_gateway,
+    )
+    overview = adapter.get_instance_overview()
+    status_info = adapter.get_connection_status()
+
+    online = bool(overview.get("online") or status_info.get("online"))
+    connected = bool(
+        status_info.get("connected")
+        or overview.get("connected")
+        or status_info.get("logged_in")
+    )
+    logged_in = bool(status_info.get("logged_in"))
+
+    if online:
+        new_db_status = (
+            "CONNECTED"
+            if connected
+            else ("PENDING_ONBOARDING" if conn.status == "PENDING_ONBOARDING" else "DISCONNECTED")
+        )
+        if conn.status != new_db_status:
+            conn.status = new_db_status
+            db.commit()
+            db.refresh(conn)
+
+    raw_phone = conn.display_phone_number or ""
+    return {
+        "found": True,
+        "branch_id": str(branch.id) if branch else None,
+        "branch_name": branch.name if branch else None,
+        "channel_id": str(conn.id),
+        "instance_name": conn.phone_number_id,
+        "db_status": conn.status,
+        "phone": raw_phone,
+        "masked_phone": _mask_phone_display(raw_phone),
+        "gateway_url": resolved_gateway,
+        "online": online,
+        "connected": connected,
+        "logged_in": logged_in,
+        "jid": overview.get("jid") or None,
+        "disconnect_reason": overview.get("disconnect_reason")
+        or status_info.get("error")
+        or overview.get("error")
+        or "",
+        "webhook": overview.get("webhook") or None,
+    }
+
+
+def request_whatsapp_pairing_code_db(
+    db: Session,
+    tenant_id: Optional[str] = None,
+    branch_id: Optional[str] = None,
+    phone_number: Optional[str] = None,
+    gateway_url: Optional[str] = None,
+    reset_stale_session: bool = False,
+    staff_user_id: Optional[str] = None,
+) -> dict[str, Any]:
+    from app.adapters.evolution import EvolutionGoAdapter
+    from app.core.config import settings
+    from app.models.communication import TenantAuditEvent
+
+    tenant, branch, conn = _resolve_clinic_whatsapp_channel(
+        db, tenant_id=tenant_id, branch_id=branch_id
+    )
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+    if not conn or not conn.phone_number_id:
+        raise ValueError("WHATSAPP_CHANNEL_NOT_FOUND")
+
+    target_phone_raw = (phone_number or conn.display_phone_number or "").strip()
+    target_digits = _normalize_phone_digits(target_phone_raw)
+    if len(target_digits) < 8:
+        raise ValueError("INVALID_WHATSAPP_PHONE")
+
+    resolved_gateway = _sanitize_gateway_url(gateway_url) or settings.EVOLUTION_API_URL
+    adapter = EvolutionGoAdapter(
+        instance_name=conn.phone_number_id,
+        api_url=resolved_gateway,
+    )
+    result = adapter.request_pairing_code(
+        phone_number=target_digits,
+        subscribe=["MESSAGE"],
+        reset_stale_session=bool(reset_stale_session),
+    )
+
+    if result.get("already_connected"):
+        if conn.status != "CONNECTED":
+            conn.status = "CONNECTED"
+            db.commit()
+        return {
+            "success": True,
+            "already_connected": True,
+            "connected": True,
+            "instance_name": conn.phone_number_id,
+            "phone": f"+{target_digits}",
+            "masked_phone": _mask_phone_display(target_digits),
+            "pairing_code": None,
+            "gateway_url": resolved_gateway,
+            "db_status": conn.status,
+            "status_changed": False,
+        }
+
+    if not result.get("success") or not result.get("pairing_code"):
+        raise ValueError(result.get("error") or "PAIRING_CODE_FAILED")
+
+    previous_status = conn.status
+    conn.status = "PENDING_ONBOARDING"
+    if phone_number and target_digits:
+        formatted_phone = f"+{target_digits}"
+        if conn.display_phone_number != formatted_phone:
+            conn.display_phone_number = formatted_phone
+
+    audit = TenantAuditEvent(
+        tenant_id=tenant.id,
+        actor_type="STAFF" if staff_user_id else "SYSTEM",
+        actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+        action="WHATSAPP_PAIRING_CODE_REQUESTED",
+        resource_type="channel_connection",
+        resource_id=str(conn.id),
+        details={
+            "instance_name": conn.phone_number_id,
+            "masked_phone": _mask_phone_display(target_digits),
+            "reset_stale_session": bool(reset_stale_session),
+            "gateway_url": resolved_gateway,
+        },
+    )
+    db.add(audit)
+    db.commit()
+
+    return {
+        "success": True,
+        "already_connected": False,
+        "connected": False,
+        "instance_name": conn.phone_number_id,
+        "phone": f"+{target_digits}",
+        "masked_phone": _mask_phone_display(target_digits),
+        "pairing_code": result["pairing_code"],
+        "gateway_url": resolved_gateway,
+        "db_status": conn.status,
+        "status_changed": previous_status != conn.status,
+    }
