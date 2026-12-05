@@ -514,6 +514,24 @@ export const clinicApi = {
       tenantId
     ),
 
+  getReports: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: {
+      period?: "today" | "7d" | "30d" | "custom";
+      start_date?: string | null;
+      end_date?: string | null;
+      branch_id?: string | null;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.period) q.set("period", params.period);
+    if (params?.start_date) q.set("start_date", params.start_date);
+    if (params?.end_date) q.set("end_date", params.end_date);
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/reports${qs}`, { method: "GET" }, tenantId);
+  },
+
   broadcastDelay: (doctorId: string, delayMinutes: number, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/queue/delay-broadcast", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, delay_minutes: delayMinutes, reason }) }, tenantId),
 

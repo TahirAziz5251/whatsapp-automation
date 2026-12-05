@@ -57,6 +57,7 @@ from app.services.clinic_service import (
     create_clinic_service_db,
     update_clinic_service_db,
     update_tariff_policy_db,
+    get_clinic_reports_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -1296,4 +1297,30 @@ async def update_clinic_service(
             data=result,
         )
     return result
+
+
+@router.get("/reports")
+def get_clinic_reports(
+    period: str = Query("7d", description="Period: today, 7d, 30d, custom"),
+    start_date: Optional[str] = Query(None, description="Custom start YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="Custom end YYYY-MM-DD"),
+    branch_id: Optional[str] = Query(None),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 10: Reception Reports & Analytics backed strictly by PostgreSQL and Knowledge Base."""
+    try:
+        return get_clinic_reports_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            period=period,
+            start_date_str=start_date,
+            end_date_str=end_date,
+            branch_id=branch_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code == "TENANT_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
 

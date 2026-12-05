@@ -93,7 +93,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: "INSIGHTS",
     items: [
-      { label: "Reports", href: "/reception/reports", icon: BarChart3, lockedTag: "Biz" },
+      { label: "Reports", href: "/reception/reports", icon: BarChart3 },
     ],
   },
   {
@@ -209,7 +209,9 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   ? "Doctors & Availability"
                   : pathname === "/reception/services"
                     ? "Services & Fees"
-                    : "Reception Desk Console";
+                    : pathname === "/reception/reports"
+                      ? "Reports & Analytics"
+                      : "Reception Desk Console";
 
   const sidebarContent = (isMobileDrawer: boolean) => {
     const isIconOnly = collapsed && !isMobileDrawer;
@@ -512,7 +514,7 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
     <div className="min-h-screen bg-gt-canvas text-gt-ink flex">
       {/* Desktop / Tablet Persistent Left Rail */}
       <aside
-        className={`hidden md:block fixed left-0 top-0 bottom-0 z-40 transition-all duration-150 ${collapsed ? "w-[72px]" : "w-[250px]"
+        className={`hidden md:block print:hidden fixed left-0 top-0 bottom-0 z-40 transition-all duration-150 ${collapsed ? "w-[72px]" : "w-[250px]"
           }`}
       >
         {sidebarContent(false)}
@@ -534,10 +536,10 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
       {/* Right Main Column */}
       <div
         className={`flex-1 flex flex-col min-w-0 transition-all duration-150 ${collapsed ? "md:pl-[72px]" : "md:pl-[250px]"
-          }`}
+          } print:pl-0`}
       >
         {/* Fixed Top Bar (64px) + Branch Context Bar (38px) */}
-        <header className="sticky top-0 z-30 bg-gt-surface border-b border-gt-line">
+        <header className="sticky top-0 z-30 bg-gt-surface border-b border-gt-line print:hidden">
           <div className="h-16 px-4 sm:px-6 flex items-center justify-between gap-3 border-b border-gt-line">
             {/* Left: Mobile Menu Trigger + Page Title + SSE Pill */}
             <div className="flex items-center gap-3 min-w-0">
@@ -585,7 +587,9 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   placeholder={
                     pathname === "/reception/services"
                       ? "Search services, codes, doctors..."
-                      : "Search patient, phone or token..."
+                      : pathname === "/reception/reports"
+                        ? "Search doctors, departments, or reports..."
+                        : "Search patient, phone or token..."
                   }
                   className="w-full h-10 pl-9 pr-16 bg-gt-surface-low text-gt-ink text-[14px] rounded-gt-input border border-gt-line focus:outline-none focus:ring-2 focus:ring-gt-focus transition-all"
                 />

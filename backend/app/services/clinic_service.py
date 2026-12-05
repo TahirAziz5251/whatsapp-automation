@@ -7748,3 +7748,372 @@ def update_tariff_policy_db(
         "walk_in_surcharge_pkr": surcharge,
         "walk_in_surcharge_note": t_settings["walk_in_surcharge_note"],
     }
+
+
+# ---------------------------------------------------------------------------
+# MILESTONE 10: Reception Reports & Analytics (/reception/reports)
+# ---------------------------------------------------------------------------
+
+
+def get_clinic_reports_db(
+    db: Session,
+    tenant_id: str,
+    period: str = "7d",
+    start_date_str: Optional[str] = None,
+    end_date_str: Optional[str] = None,
+    branch_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Milestone 10: SQL-reconciled clinic reports, daily volume, outcome breakdown, AI resolution, and doctor throughput."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+
+    tz_name, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    today = now_local.date()
+    currency = tenant.currency or "PKR"
+    t_settings = dict(tenant.settings or {})
+
+    norm_period = (period or "7d").strip().lower()
+    if norm_period == "today":
+        start_date = today
+        end_date = today
+        period_key = "today"
+    elif norm_period in ("30d", "month", "last_30_days"):
+        start_date = today - timedelta(days=29)
+        end_date = today
+        period_key = "30d"
+    elif norm_period == "custom":
+        if not start_date_str or not end_date_str:
+            raise ValueError("CUSTOM_DATES_REQUIRED")
+        try:
+            start_date = date.fromisoformat(start_date_str.strip()[:10])
+            end_date = date.fromisoformat(end_date_str.strip()[:10])
+        except ValueError:
+            raise ValueError("INVALID_DATE_RANGE")
+        if start_date > end_date or (end_date - start_date).days > 366:
+            raise ValueError("INVALID_DATE_RANGE")
+        period_key = "custom"
+    else:
+        start_date = today - timedelta(days=6)
+        end_date = today
+        period_key = "7d"
+
+    span_days = (end_date - start_date).days + 1
+    prev_end = start_date - timedelta(days=1)
+    prev_start = prev_end - timedelta(days=span_days - 1)
+
+    branch_uuid = _safe_parse_uuid(branch_id) if branch_id and branch_id not in ("all", "ALL") else None
+    branch = None
+    if branch_uuid:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid, ClinicBranch.id == branch_uuid)
+            .first()
+        )
+    if not branch:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid)
+            .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+            .first()
+        )
+
+    # 1. Appointments in selected period & previous comparison window
+    apt_q = (
+        db.query(ClinicAppointment, ClinicDoctor)
+        .join(
+            ClinicDoctor,
+            (ClinicAppointment.tenant_id == ClinicDoctor.tenant_id)
+            & (ClinicAppointment.doctor_id == ClinicDoctor.id),
+        )
+        .filter(
+            ClinicAppointment.tenant_id == tenant_uuid,
+            ClinicAppointment.appointment_date >= start_date,
+            ClinicAppointment.appointment_date <= end_date,
+        )
+    )
+    prev_q = db.query(ClinicAppointment).filter(
+        ClinicAppointment.tenant_id == tenant_uuid,
+        ClinicAppointment.appointment_date >= prev_start,
+        ClinicAppointment.appointment_date <= prev_end,
+    )
+    if branch_uuid is not None:
+        is_def = bool(branch and branch.is_default)
+        if is_def:
+            apt_q = apt_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+            prev_q = prev_q.filter((ClinicAppointment.branch_id == branch_uuid) | (ClinicAppointment.branch_id.is_(None)))
+        else:
+            apt_q = apt_q.filter(ClinicAppointment.branch_id == branch_uuid)
+            prev_q = prev_q.filter(ClinicAppointment.branch_id == branch_uuid)
+
+    apt_rows = apt_q.order_by(ClinicAppointment.appointment_date.asc(), ClinicAppointment.slot_time.asc()).all()
+    prev_visits_count = prev_q.count()
+
+    # 2. Audit events for real check-in -> consultation start wait timing
+    period_start_utc = datetime.combine(start_date, time.min, tzinfo=now_local.tzinfo).astimezone(timezone.utc)
+    period_end_utc = datetime.combine(end_date, time.max, tzinfo=now_local.tzinfo).astimezone(timezone.utc)
+
+    from app.models.communication import TenantAuditEvent, TenantConversation, TenantOutboxMessage
+
+    checkin_ts_by_apt: Dict[str, datetime] = {}
+    if apt_rows:
+        apt_ids_str = [str(a.id) for a, _ in apt_rows]
+        checkin_events = (
+            db.query(TenantAuditEvent)
+            .filter(
+                TenantAuditEvent.tenant_id == tenant_uuid,
+                TenantAuditEvent.action.in_(["PATIENT_CHECKED_IN", "WALK_IN_ADDED", "VIP_WALK_IN_ADDED"]),
+                TenantAuditEvent.resource_id.in_(apt_ids_str),
+            )
+            .order_by(TenantAuditEvent.created_at.asc())
+            .all()
+        )
+        for ev in checkin_events:
+            if ev.resource_id and ev.created_at and ev.resource_id not in checkin_ts_by_apt:
+                c_ts = ev.created_at if ev.created_at.tzinfo else ev.created_at.replace(tzinfo=timezone.utc)
+                checkin_ts_by_apt[str(ev.resource_id)] = c_ts
+
+    # 3. Core visit outcome counts & wait/duration measurement
+    total_visits = len(apt_rows)
+    completed_count = 0
+    no_show_count = 0
+    cancelled_count = 0
+    active_scheduled_count = 0
+    walk_in_total = 0
+    booked_total = 0
+    gross_revenue_pkr = 0.0
+
+    all_wait_samples: List[float] = []
+    all_consult_samples: List[float] = []
+    waits_by_doc: Dict[str, List[float]] = {}
+    consults_by_doc: Dict[str, List[float]] = {}
+
+    for apt, doc in apt_rows:
+        st = (apt.status or "BOOKED").upper()
+        if st == "COMPLETED":
+            completed_count += 1
+            gross_revenue_pkr += float(doc.fee_pkr or 0)
+        elif st == "NO_SHOW":
+            no_show_count += 1
+        elif st == "CANCELLED":
+            cancelled_count += 1
+        else:
+            active_scheduled_count += 1
+
+        if (apt.appointment_number or "").startswith("APT-W-"):
+            walk_in_total += 1
+        else:
+            booked_total += 1
+
+        doc_key = str(doc.id)
+        if apt.consultation_duration_seconds and apt.consultation_duration_seconds > 0:
+            dur_min = apt.consultation_duration_seconds / 60.0
+            all_consult_samples.append(dur_min)
+            consults_by_doc.setdefault(doc_key, []).append(dur_min)
+
+        if apt.consultation_started_at:
+            started_utc = (
+                apt.consultation_started_at
+                if apt.consultation_started_at.tzinfo
+                else apt.consultation_started_at.replace(tzinfo=timezone.utc)
+            )
+            c_in = checkin_ts_by_apt.get(str(apt.id))
+            wait_min: Optional[float] = None
+            if c_in and started_utc >= c_in:
+                diff = (started_utc - c_in).total_seconds() / 60.0
+                if 0.0 <= diff <= 240.0:
+                    wait_min = diff
+            elif apt.appointment_date and apt.slot_time:
+                sched_utc = datetime.combine(apt.appointment_date, apt.slot_time, tzinfo=now_local.tzinfo).astimezone(
+                    timezone.utc
+                )
+                diff = (started_utc - sched_utc).total_seconds() / 60.0
+                if 0.0 <= diff <= 180.0:
+                    wait_min = diff
+            if wait_min is not None:
+                all_wait_samples.append(wait_min)
+                waits_by_doc.setdefault(doc_key, []).append(wait_min)
+
+    completion_rate_pct = round((completed_count / total_visits) * 100, 1) if total_visits > 0 else None
+    avg_wait_minutes = round(sum(all_wait_samples) / len(all_wait_samples), 1) if all_wait_samples else None
+    avg_consult_minutes = round(sum(all_consult_samples) / len(all_consult_samples), 1) if all_consult_samples else None
+    wait_target_minutes = int(t_settings.get("wait_target_minutes") or 15)
+
+    delta_vs_prev_pct: Optional[float] = None
+    if prev_visits_count > 0:
+        delta_vs_prev_pct = round(((total_visits - prev_visits_count) / prev_visits_count) * 100, 1)
+
+    # 4. WhatsApp AI Resolution strictly from TenantConversation
+    conv_q = db.query(TenantConversation).filter(
+        TenantConversation.tenant_id == tenant_uuid,
+        TenantConversation.last_message_at >= period_start_utc,
+        TenantConversation.last_message_at <= period_end_utc,
+    )
+    if branch_uuid is not None:
+        is_def = bool(branch and branch.is_default)
+        if is_def:
+            conv_q = conv_q.filter((TenantConversation.branch_id == branch_uuid) | (TenantConversation.branch_id.is_(None)))
+        else:
+            conv_q = conv_q.filter(TenantConversation.branch_id == branch_uuid)
+
+    convs = conv_q.all()
+    total_chats = len(convs)
+    ai_resolved_chats = sum(
+        1 for c in convs if not bool(c.ai_paused) and (c.status or "").upper() != "PAUSED_FOR_HUMAN"
+    )
+    ai_resolution_pct = round((ai_resolved_chats / total_chats) * 100) if total_chats > 0 else None
+
+    # 5. Daily / Bucketed Volume Series (Booked vs Walk-in)
+    day_counts: Dict[date, Dict[str, int]] = {}
+    for offset in range(span_days):
+        d_cur = start_date + timedelta(days=offset)
+        day_counts[d_cur] = {"booked": 0, "walk_in": 0}
+    for apt, _ in apt_rows:
+        bucket = day_counts.get(apt.appointment_date)
+        if bucket is not None:
+            if (apt.appointment_number or "").startswith("APT-W-"):
+                bucket["walk_in"] += 1
+            else:
+                bucket["booked"] += 1
+
+    daily_volume: List[Dict[str, Any]] = []
+    if span_days <= 14:
+        for d_cur in sorted(day_counts.keys()):
+            c_map = day_counts[d_cur]
+            daily_volume.append(
+                {
+                    "label": d_cur.strftime("%a") if span_days == 7 else d_cur.strftime("%d %b"),
+                    "date": d_cur.isoformat(),
+                    "booked": c_map["booked"],
+                    "walk_in": c_map["walk_in"],
+                    "total": c_map["booked"] + c_map["walk_in"],
+                }
+            )
+    else:
+        # Group into ~5-day intervals cleanly for 30d/custom ranges
+        sorted_days = sorted(day_counts.keys())
+        step = max(2, (len(sorted_days) + 6) // 7)
+        for i in range(0, len(sorted_days), step):
+            chunk = sorted_days[i : i + step]
+            b_sum = sum(day_counts[d]["booked"] for d in chunk)
+            w_sum = sum(day_counts[d]["walk_in"] for d in chunk)
+            lbl = (
+                f"{chunk[0].strftime('%d %b')}"
+                if len(chunk) == 1
+                else f"{chunk[0].strftime('%d')}-{chunk[-1].strftime('%d %b')}"
+            )
+            daily_volume.append(
+                {
+                    "label": lbl,
+                    "date": chunk[0].isoformat(),
+                    "booked": b_sum,
+                    "walk_in": w_sum,
+                    "total": b_sum + w_sum,
+                }
+            )
+
+    # 6. Doctor & Department Breakdown
+    doc_q = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.is_active == True)
+    if branch_uuid is not None:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id.is_(None)))
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+
+    doctor_performance: List[Dict[str, Any]] = []
+    for doc in doctors:
+        d_apts = [apt for apt, d_obj in apt_rows if d_obj.id == doc.id]
+        d_total = len(d_apts)
+        d_completed = sum(1 for a in d_apts if (a.status or "").upper() == "COMPLETED")
+        d_noshows = sum(1 for a in d_apts if (a.status or "").upper() == "NO_SHOW")
+        d_followups = sum(1 for a in d_apts if (a.follow_up_task or "").strip())
+        d_rev = sum(float(doc.fee_pkr or 0) for a in d_apts if (a.status or "").upper() == "COMPLETED")
+        d_waits = waits_by_doc.get(str(doc.id), [])
+        d_consults = consults_by_doc.get(str(doc.id), [])
+        d_avg_wait = round(sum(d_waits) / len(d_waits), 1) if d_waits else None
+        d_avg_consult = round(sum(d_consults) / len(d_consults), 1) if d_consults else None
+        delta_target = round(d_avg_wait - wait_target_minutes, 1) if d_avg_wait is not None else None
+
+        doctor_performance.append(
+            {
+                "doctor_id": str(doc.id),
+                "doctor_name": doc.name,
+                "department": doc.specialty,
+                "room_number": doc.room_number or "",
+                "total_visits": d_total,
+                "completed_visits": d_completed,
+                "avg_consult_minutes": d_avg_consult,
+                "avg_wait_minutes": d_avg_wait,
+                "wait_vs_target_minutes": delta_target,
+                "wait_samples_count": len(d_waits),
+                "no_shows": d_noshows,
+                "follow_ups": d_followups,
+                "revenue_pkr": d_rev,
+            }
+        )
+
+    # 7. Real Outbox & Knowledge Base Grounding Footer
+    outbox_q = db.query(TenantOutboxMessage).filter(
+        TenantOutboxMessage.tenant_id == tenant_uuid,
+        TenantOutboxMessage.created_at >= period_start_utc,
+        TenantOutboxMessage.created_at <= period_end_utc,
+    )
+    outbox_dispatched = outbox_q.filter(TenantOutboxMessage.status == "DISPATCHED").count()
+    outbox_failed = outbox_q.filter(TenantOutboxMessage.status.in_(["FAILED", "DEAD_LETTER"])).count()
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+
+    return {
+        "currency": currency,
+        "timezone": tz_name,
+        "branch": {
+            "id": str(branch.id) if branch else None,
+            "name": branch.name if branch else tenant.name,
+            "code": branch.code if branch else tenant.slug.upper(),
+        },
+        "period": {
+            "key": period_key,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "label": (
+                start_date.strftime("%d %b %Y")
+                if start_date == end_date
+                else f"{start_date.strftime('%d %b')} - {end_date.strftime('%d %b %Y')}"
+            ),
+            "span_days": span_days,
+        },
+        "kpis": {
+            "total_visits": total_visits,
+            "prev_visits": prev_visits_count,
+            "delta_vs_prev_pct": delta_vs_prev_pct,
+            "completion_rate_pct": completion_rate_pct,
+            "completed_count": completed_count,
+            "no_show_count": no_show_count,
+            "cancelled_count": cancelled_count,
+            "active_scheduled_count": active_scheduled_count,
+            "booked_count": booked_total,
+            "walk_in_count": walk_in_total,
+            "gross_revenue_pkr": gross_revenue_pkr,
+            "avg_wait_minutes": avg_wait_minutes,
+            "wait_samples_count": len(all_wait_samples),
+            "wait_target_minutes": wait_target_minutes,
+            "avg_consult_minutes": avg_consult_minutes,
+            "whatsapp_ai_resolution_pct": ai_resolution_pct,
+            "whatsapp_ai_resolved_chats": ai_resolved_chats,
+            "whatsapp_total_chats": total_chats,
+        },
+        "daily_volume": daily_volume,
+        "outcome_breakdown": {
+            "total_visits": total_visits,
+            "completed": completed_count,
+            "no_shows": no_show_count,
+            "cancelled": cancelled_count,
+            "active_scheduled": active_scheduled_count,
+        },
+        "doctor_performance": doctor_performance,
+        "telemetry": {
+            "outbox_dispatched": outbox_dispatched,
+            "outbox_failed": outbox_failed,
+            "kb_docs_count": len(kb_docs),
+            "kb_docs": [{"id": d["id"], "title": d["title"], "doc_type": d["doc_type"]} for d in kb_docs],
+        },
+    }

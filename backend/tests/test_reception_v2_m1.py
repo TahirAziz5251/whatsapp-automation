@@ -1126,3 +1126,136 @@ def test_m9_services_fees_kb_and_whatsapp_sync(client):
         ).delete(synchronize_session=False)
         db.commit()
         db.close()
+
+
+def test_m10_reports_analytics_zero_dummy_and_sql_reconciliation(client):
+    """Milestone 10: /clinic/reports reconciles strictly from PostgreSQL without static dummy data."""
+    from datetime import datetime, time, timedelta, timezone
+    from app.models.clinic import ClinicDoctor
+    from app.services.clinic_service import _get_tenant_timezone_and_now
+
+    db = SessionLocal()
+    db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+    tid = uuid.UUID(ALPHA_TENANT_ID)
+    _, now_local = _get_tenant_timezone_and_now(db, ALPHA_TENANT_ID)
+    today_date = now_local.date()
+
+    doc = (
+        db.query(ClinicDoctor)
+        .filter(ClinicDoctor.tenant_id == tid, ClinicDoctor.is_active == True)
+        .order_by(ClinicDoctor.name.asc())
+        .first()
+    )
+    assert doc is not None
+    phone = f"92300{uuid.uuid4().int % 10000000:07d}"
+    created_audit_ids = []
+
+    try:
+        # Baseline report before adding test appointments
+        base_res = client.get("/api/v1/clinic/reports?period=7d", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert base_res.status_code == 200
+        base = base_res.json()
+        assert len(base["daily_volume"]) == 7
+        assert base["outcome_breakdown"]["total_visits"] == base["kpis"]["total_visits"]
+
+        # Create real contact + 2 test appointments (1 completed walk-in with timed wait, 1 booked no-show)
+        contact = PlatformContact(
+            tenant_id=tid,
+            customer_phone=phone,
+            full_name="M10 Reports Patient",
+        )
+        db.add(contact)
+        db.flush()
+
+        now_utc = datetime.now(timezone.utc)
+        apt_walkin = ClinicAppointment(
+            tenant_id=tid,
+            appointment_number=f"APT-W-M10-{uuid.uuid4().hex[:5].upper()}",
+            contact_id=contact.id,
+            doctor_id=doc.id,
+            appointment_date=today_date,
+            slot_time=time(10, 0),
+            status="COMPLETED",
+            queue_token="W-910",
+            consultation_started_at=now_utc,
+            consultation_ended_at=now_utc + timedelta(minutes=15),
+            consultation_duration_seconds=900,
+            follow_up_task="Lipid review in 7 days",
+        )
+        apt_noshow = ClinicAppointment(
+            tenant_id=tid,
+            appointment_number=f"APT-B-M10-{uuid.uuid4().hex[:5].upper()}",
+            contact_id=contact.id,
+            doctor_id=doc.id,
+            appointment_date=today_date,
+            slot_time=time(10, 30),
+            status="NO_SHOW",
+            queue_token="T-911",
+        )
+        db.add_all([apt_walkin, apt_noshow])
+        db.flush()
+
+        ev_checkin = TenantAuditEvent(
+            tenant_id=tid,
+            actor_type="USER",
+            actor_id="reception_desk",
+            action="WALK_IN_ADDED",
+            resource_type="clinic_appointment",
+            resource_id=str(apt_walkin.id),
+            details={"queue_token": "W-910"},
+            created_at=now_utc - timedelta(minutes=10),
+        )
+        db.add(ev_checkin)
+        db.flush()
+        created_audit_ids.append(ev_checkin.id)
+        db.commit()
+
+        after_res = client.get("/api/v1/clinic/reports?period=7d", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert after_res.status_code == 200
+        after = after_res.json()
+
+        # Verify exact SQL deltas
+        assert after["kpis"]["total_visits"] == base["kpis"]["total_visits"] + 2
+        assert after["kpis"]["completed_count"] == base["kpis"]["completed_count"] + 1
+        assert after["kpis"]["no_show_count"] == base["kpis"]["no_show_count"] + 1
+        assert after["kpis"]["walk_in_count"] == base["kpis"]["walk_in_count"] + 1
+        assert after["kpis"]["booked_count"] == base["kpis"]["booked_count"] + 1
+        assert after["kpis"]["avg_wait_minutes"] is not None
+
+        # Verify daily volume bar sum matches SQL counts
+        assert sum(d["booked"] for d in after["daily_volume"]) == after["kpis"]["booked_count"]
+        assert sum(d["walk_in"] for d in after["daily_volume"]) == after["kpis"]["walk_in_count"]
+
+        # Verify doctor table increments accurately
+        base_doc = next(d for d in base["doctor_performance"] if d["doctor_id"] == str(doc.id))
+        after_doc = next(d for d in after["doctor_performance"] if d["doctor_id"] == str(doc.id))
+        assert after_doc["total_visits"] == base_doc["total_visits"] + 2
+        assert after_doc["completed_visits"] == base_doc["completed_visits"] + 1
+        assert after_doc["no_shows"] == base_doc["no_shows"] + 1
+        assert after_doc["follow_ups"] == base_doc["follow_ups"] + 1
+
+        # Verify custom range + validation
+        today_iso = today_date.isoformat()
+        cust_res = client.get(
+            f"/api/v1/clinic/reports?period=custom&start_date={today_iso}&end_date={today_iso}",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert cust_res.status_code == 200
+        assert len(cust_res.json()["daily_volume"]) == 1
+
+        bad_res = client.get(
+            "/api/v1/clinic/reports?period=custom&start_date=2026-12-10&end_date=2026-12-01",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        )
+        assert bad_res.status_code == 400
+    finally:
+        _cleanup_phone_records(ALPHA_TENANT_ID, phone)
+        db.expire_all()
+        db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+        if created_audit_ids:
+            db.query(TenantAuditEvent).filter(
+                TenantAuditEvent.tenant_id == tid,
+                TenantAuditEvent.id.in_(created_audit_ids),
+            ).delete(synchronize_session=False)
+        db.commit()
+        db.close()
