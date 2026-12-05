@@ -194,7 +194,7 @@ export default function ReceptionDoctorsPage() {
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-[24px] font-bold text-gt-ink tracking-tight">
-              Doctors and Availability
+              Doctors &amp; Availability
             </h1>
             {data && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-gt-success-bg text-gt-success text-[12px] font-semibold">

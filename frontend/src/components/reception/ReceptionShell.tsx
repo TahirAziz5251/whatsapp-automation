@@ -206,7 +206,7 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
       : pathname === "/reception/follow-ups"
       ? "Follow-ups"
       : pathname === "/reception/doctors"
-      ? "Doctors and Availability"
+      ? "Doctors & Availability"
       : "Reception Desk Console";
 
   const sidebarContent = (isMobileDrawer: boolean) => {
@@ -355,19 +355,13 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                     item.badgeKey === "doctors"
                       ? doctorsAlerts > 0
                         ? String(doctorsAlerts)
-                        : doctorsTotal > 0
-                        ? `${doctorsActive}/${doctorsTotal}`
                         : null
                       : item.badgeKey
                       ? formatBadge(summary?.sidebar_badges?.[item.badgeKey])
                       : null;
                   const resolvedBadgeStyle =
                     item.badgeKey === "doctors"
-                      ? doctorsAlerts > 0
-                        ? "bg-gt-badge-amber text-gt-badge-amber-ink"
-                        : doctorsActive > 0
-                        ? "bg-gt-success-bg/20 text-gt-branch-1 border border-gt-sidebar-line"
-                        : "bg-gt-sidebar-line/70 text-gt-sidebar-muted"
+                      ? "bg-gt-badge-amber text-gt-badge-amber-ink"
                       : item.badgeStyle || "bg-gt-badge-amber text-gt-badge-amber-ink";
 
                   return (

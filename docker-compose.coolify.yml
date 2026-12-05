@@ -327,6 +327,12 @@ services:
         ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS follow_up_task VARCHAR(255);
         ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_on_break BOOLEAN DEFAULT FALSE;
         ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_reason VARCHAR(255);
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS walk_ins_paused BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_started_at TIMESTAMPTZ;
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_late BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_minutes INT NOT NULL DEFAULT 0;
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_reason VARCHAR(255);
+        ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_marked_at TIMESTAMPTZ;
 
         ALTER TABLE clinic_appointments DROP CONSTRAINT IF EXISTS clinic_appointments_status_check;
         ALTER TABLE clinic_appointments ADD CONSTRAINT clinic_appointments_status_check CHECK (status IN ('BOOKED', 'CONFIRMED', 'CHECKED_IN', 'CALLED', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED', 'NO_SHOW'));

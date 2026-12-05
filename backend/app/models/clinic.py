@@ -48,10 +48,6 @@ class ClinicDoctor(Base):
     break_reason = Column(String(255), nullable=True)
     walk_ins_paused = Column(Boolean, default=False, nullable=False)
     break_started_at = Column(DateTime(timezone=True), nullable=True)
-    is_late = Column(Boolean, default=False, nullable=False)
-    late_minutes = Column(Integer, default=0, nullable=False)
-    late_reason = Column(String(255), nullable=True)
-    late_marked_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 

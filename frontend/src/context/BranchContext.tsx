@@ -84,9 +84,9 @@ const BranchCtx = createContext<BranchContextState>({
   lastSseEvent: null,
   lastSyncedAt: null,
   globalSearch: "",
-  setGlobalSearch: () => {},
-  setBranch: () => {},
-  refreshAll: async () => {},
+  setGlobalSearch: () => { },
+  setBranch: () => { },
+  refreshAll: async () => { },
 });
 
 export function BranchProvider({
@@ -107,15 +107,32 @@ export function BranchProvider({
 
   const refreshAll = useCallback(async () => {
     try {
-      setError(null);
       const branchParam = requestedScope === "all" ? null : selectedBranchId;
-      const [ctxRes, sumRes] = await Promise.all([
+      const [ctxResult, sumResult] = await Promise.allSettled([
         clinicApi.getContext(tenantId, selectedBranchId, requestedScope),
         clinicApi.getDashboardSummary(tenantId, branchParam),
       ]);
-      setContext(ctxRes);
-      setSummary(sumRes);
-      setLastSyncedAt(new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+
+      if (ctxResult.status === "fulfilled") {
+        setContext(ctxResult.value);
+      }
+      if (sumResult.status === "fulfilled") {
+        setSummary(sumResult.value);
+      }
+
+      if (ctxResult.status === "rejected" && sumResult.status === "rejected") {
+        setError(ctxResult.reason?.message || "Failed to load clinic dashboard state");
+      } else if (sumResult.status === "rejected") {
+        setError(sumResult.reason?.message || "Failed to load live dashboard metrics");
+      } else if (ctxResult.status === "rejected") {
+        setError(ctxResult.reason?.message || "Failed to load clinic context");
+      } else {
+        setError(null);
+      }
+
+      if (ctxResult.status === "fulfilled" || sumResult.status === "fulfilled") {
+        setLastSyncedAt(new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+      }
     } catch (err: any) {
       setError(err?.message || "Failed to load clinic dashboard state");
     } finally {

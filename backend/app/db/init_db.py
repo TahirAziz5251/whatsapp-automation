@@ -305,27 +305,33 @@ CREATE TABLE IF NOT EXISTS clinic_appointments (
     CONSTRAINT fk_clinic_appointment_doctor FOREIGN KEY (tenant_id, doctor_id) REFERENCES clinic_doctors(tenant_id, id) ON DELETE RESTRICT
 );
 
--- Migrations for existing database
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_on_break BOOLEAN DEFAULT FALSE;
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_reason VARCHAR(255);
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS walk_ins_paused BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_started_at TIMESTAMPTZ;
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_late BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_minutes INT NOT NULL DEFAULT 0;
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_reason VARCHAR(255);
-ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_marked_at TIMESTAMPTZ;
+-- Migrations for existing database (wrapped so non-owner runtime users do not fail bootstrap)
+DO $$
+BEGIN
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_on_break BOOLEAN DEFAULT FALSE;
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_reason VARCHAR(255);
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS walk_ins_paused BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS break_started_at TIMESTAMPTZ;
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS is_late BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_minutes INT NOT NULL DEFAULT 0;
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_reason VARCHAR(255);
+    ALTER TABLE clinic_doctors ADD COLUMN IF NOT EXISTS late_marked_at TIMESTAMPTZ;
 
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS priority VARCHAR(16) NOT NULL DEFAULT 'NORMAL';
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent BOOLEAN DEFAULT FALSE;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent_at TIMESTAMPTZ;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_2h_sent BOOLEAN DEFAULT FALSE;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_2h_sent_at TIMESTAMPTZ;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_30m_sent BOOLEAN DEFAULT FALSE;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_30m_sent_at TIMESTAMPTZ;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_started_at TIMESTAMPTZ;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_ended_at TIMESTAMPTZ;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_duration_seconds INT;
-ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS follow_up_task VARCHAR(255);
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS priority VARCHAR(16) NOT NULL DEFAULT 'NORMAL';
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent BOOLEAN DEFAULT FALSE;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_24h_sent_at TIMESTAMPTZ;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_2h_sent BOOLEAN DEFAULT FALSE;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_2h_sent_at TIMESTAMPTZ;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_30m_sent BOOLEAN DEFAULT FALSE;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS reminder_30m_sent_at TIMESTAMPTZ;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_started_at TIMESTAMPTZ;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_ended_at TIMESTAMPTZ;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS consultation_duration_seconds INT;
+    ALTER TABLE clinic_appointments ADD COLUMN IF NOT EXISTS follow_up_task VARCHAR(255);
+EXCEPTION
+    WHEN insufficient_privilege THEN NULL;
+    WHEN OTHERS THEN NULL;
+END $$;
 
 DO $$
 BEGIN
@@ -615,9 +621,14 @@ def bootstrap_database():
         logger.info("Verifying and bootstrapping platform_db database schema and seeds...")
         with engine.begin() as conn:
             conn.execute(text(INIT_SQL))
-            from app.services.ai.embedding_utils import sync_knowledge_base_embeddings
-            kb_stats = sync_knowledge_base_embeddings(conn)
-            logger.info(f"Knowledge base pgvector sync complete: {kb_stats}")
         logger.info("Database schema and seeds successfully verified and bootstrapped!")
     except Exception as e:
         logger.error(f"Error bootstrapping database schema: {e}", exc_info=True)
+
+    try:
+        with engine.begin() as conn:
+            from app.services.ai.embedding_utils import sync_knowledge_base_embeddings
+            kb_stats = sync_knowledge_base_embeddings(conn)
+            logger.info(f"Knowledge base pgvector sync complete: {kb_stats}")
+    except Exception as emb_err:
+        logger.warning(f"Knowledge base pgvector sync skipped: {emb_err}")

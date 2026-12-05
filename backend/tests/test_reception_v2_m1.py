@@ -834,10 +834,6 @@ def test_m8_doctors_availability_late_break_and_matrix(client):
     assert tariq is not None
     orig_break = bool(tariq.is_on_break)
     orig_break_reason = tariq.break_reason
-    orig_late = bool(getattr(tariq, "is_late", False))
-    orig_late_mins = int(getattr(tariq, "late_minutes", 0) or 0)
-    orig_late_reason = getattr(tariq, "late_reason", None)
-    orig_late_at = getattr(tariq, "late_marked_at", None)
 
     try:
         # 1. Fetch overall Doctors & Availability payload
@@ -982,9 +978,16 @@ def test_m8_doctors_availability_late_break_and_matrix(client):
         if restore_doc:
             restore_doc.is_on_break = orig_break
             restore_doc.break_reason = orig_break_reason
-            restore_doc.is_late = orig_late
-            restore_doc.late_minutes = orig_late_mins
-            restore_doc.late_reason = orig_late_reason
-            restore_doc.late_marked_at = orig_late_at
+        try:
+            db.execute(
+                text(
+                    "UPDATE clinic_doctors SET is_late = FALSE, late_minutes = 0, "
+                    "late_reason = NULL, late_marked_at = NULL "
+                    "WHERE id = :did"
+                ),
+                {"did": tariq.id},
+            )
+        except Exception:
+            pass
         db.commit()
         db.close()

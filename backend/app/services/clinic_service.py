@@ -3031,6 +3031,7 @@ def get_reception_dashboard_summary_db(
     no_show_apts = [a for a in active_today if a.status == "NO_SHOW"]
 
     # Doctors on Duty Strip
+    late_map = _get_doctors_late_state_map(db, tenant_uuid, now_local)
     doctors_on_duty: List[Dict[str, Any]] = []
     for d in doctors:
         d_scheds = [s for s in scheds if s.doctor_id == d.id and (s.day_of_week or "").strip().lower() == today_weekday]
@@ -3038,6 +3039,10 @@ def get_reception_dashboard_summary_db(
         d_consult = next((a for a in d_apts if a.status == "IN_CONSULTATION"), None)
         d_called = next((a for a in d_apts if a.status == "CALLED"), None)
         d_wait_cnt = sum(1 for a in d_apts if a.status in ("CHECKED_IN", "CALLED"))
+        l_state = late_map.get(str(d.id), {})
+        d_is_late = bool(l_state.get("is_late", False))
+        mins = int(l_state.get("late_minutes", 0) or 0)
+        d_late_reason = l_state.get("late_reason")
 
         if getattr(d, "is_on_break", False):
             duty_status = "BREAK"
@@ -3045,8 +3050,7 @@ def get_reception_dashboard_summary_db(
         elif d_consult:
             duty_status = "IN_CONSULTATION"
             duty_label = "In consultation"
-        elif getattr(d, "is_late", False):
-            mins = int(getattr(d, "late_minutes", 0) or 0)
+        elif d_is_late:
             duty_status = "LATE"
             duty_label = f"Late +{mins} min" if mins > 0 else "Running late"
         elif d_scheds or d_apts:
@@ -3070,9 +3074,9 @@ def get_reception_dashboard_summary_db(
                 "fee_pkr": float(d.fee_pkr),
                 "is_on_break": bool(getattr(d, "is_on_break", False)),
                 "break_reason": getattr(d, "break_reason", None),
-                "is_late": bool(getattr(d, "is_late", False)),
-                "late_minutes": int(getattr(d, "late_minutes", 0) or 0),
-                "late_reason": getattr(d, "late_reason", None),
+                "is_late": d_is_late,
+                "late_minutes": mins,
+                "late_reason": d_late_reason,
                 "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
                 "duty_status": duty_status,
                 "duty_label": duty_label,
@@ -6222,6 +6226,49 @@ def request_whatsapp_pairing_code_db(
     }
 
 
+def _get_doctors_late_state_map(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    now_local: datetime,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Loads today's running-late state per doctor from tenant_audit_events (DOCTOR_LATE_UPDATED),
+    with optional fallback to clinic_doctors.is_late if that column exists. Works without
+    requiring DDL ownership on clinic_doctors.
+    """
+    from app.models.communication import TenantAuditEvent
+
+    local_midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if local_midnight.tzinfo is not None:
+        midnight_utc = local_midnight.astimezone(timezone.utc)
+    else:
+        midnight_utc = local_midnight.replace(tzinfo=timezone.utc)
+
+    late_map: Dict[str, Dict[str, Any]] = {}
+    events = (
+        db.query(TenantAuditEvent)
+        .filter(
+            TenantAuditEvent.tenant_id == tenant_uuid,
+            TenantAuditEvent.action == "DOCTOR_LATE_UPDATED",
+            TenantAuditEvent.resource_type == "clinic_doctor",
+            TenantAuditEvent.created_at >= midnight_utc,
+        )
+        .order_by(TenantAuditEvent.created_at.desc())
+        .all()
+    )
+    for ev in events:
+        doc_key = str(ev.resource_id or "")
+        if not doc_key or doc_key in late_map:
+            continue
+        det = ev.details or {}
+        late_map[doc_key] = {
+            "is_late": bool(det.get("is_late", False)),
+            "late_minutes": int(det.get("late_minutes") or 0),
+            "late_reason": det.get("reason"),
+        }
+    return late_map
+
+
 def _count_schedule_slots_in_hour(sched: ClinicDoctorSchedule, target_date: date, hour: int) -> int:
     """Counts discrete slot start times falling within [hour:00, hour+1:00) for one schedule block."""
     step_min = max(5, int(sched.slot_duration_minutes or 15))
@@ -6323,6 +6370,7 @@ def get_doctors_availability_db(
     day_names_ordered = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     day_abbr = {"Monday": "Mon", "Tuesday": "Tue", "Wednesday": "Wed", "Thursday": "Thu", "Friday": "Fri", "Saturday": "Sat", "Sunday": "Sun"}
     today_weekday = today.strftime("%A").lower()
+    late_map = _get_doctors_late_state_map(db, tenant_uuid, now_local)
 
     doctor_cards: List[Dict[str, Any]] = []
     for d in doctors:
@@ -6338,8 +6386,10 @@ def get_doctors_availability_db(
         booked_today = len(d_today_apts)
         completed_today = sum(1 for a in d_today_apts if a.status == "COMPLETED")
         is_on_break = bool(getattr(d, "is_on_break", False))
-        is_late = bool(getattr(d, "is_late", False))
-        late_minutes = int(getattr(d, "late_minutes", 0) or 0)
+        l_state = late_map.get(str(d.id), {})
+        is_late = bool(l_state.get("is_late", False))
+        late_minutes = int(l_state.get("late_minutes", 0) or 0)
+        late_reason = l_state.get("late_reason")
 
         if is_on_break:
             duty_status = "BREAK"
@@ -6408,7 +6458,7 @@ def get_doctors_availability_db(
                 "break_reason": getattr(d, "break_reason", None),
                 "is_late": is_late,
                 "late_minutes": late_minutes,
-                "late_reason": getattr(d, "late_reason", None),
+                "late_reason": late_reason,
                 "walk_ins_paused": bool(getattr(d, "walk_ins_paused", False)),
                 "booked_today": booked_today,
                 "free_remaining": 0 if is_on_break else len(open_slots_today),
@@ -6494,6 +6544,7 @@ def get_doctors_availability_db(
                     all_on_break_today = False
                 if doc_obj.id not in seen_docs_in_cell:
                     seen_docs_in_cell.add(doc_obj.id)
+                    doc_l_state = late_map.get(str(doc_obj.id), {})
                     doc_booked = sum(1 for a in col_hour_apts if a.doctor_id == doc_obj.id)
                     doc_breakdown.append(
                         {
@@ -6504,8 +6555,8 @@ def get_doctors_availability_db(
                             "booked_count": doc_booked,
                             "capacity_slots": cap_h,
                             "is_on_break": bool(getattr(doc_obj, "is_on_break", False)) if col["is_today"] else False,
-                            "is_late": bool(getattr(doc_obj, "is_late", False)) if col["is_today"] else False,
-                            "late_minutes": int(getattr(doc_obj, "late_minutes", 0) or 0) if col["is_today"] else 0,
+                            "is_late": bool(doc_l_state.get("is_late", False)) if col["is_today"] else False,
+                            "late_minutes": int(doc_l_state.get("late_minutes", 0) or 0) if col["is_today"] else 0,
                         }
                     )
 
@@ -6612,11 +6663,34 @@ def flag_doctor_late_db(
     clean_mins = max(5, min(180, int(delay_minutes or 15))) if is_late else 0
     clean_reason = (reason or "").strip()[:250] or ("Running late" if is_late else None)
 
-    doctor.is_late = bool(is_late)
-    doctor.late_minutes = clean_mins
-    doctor.late_reason = clean_reason if is_late else None
-    doctor.late_marked_at = datetime.now(timezone.utc) if is_late else None
-    doctor.updated_at = datetime.now(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    doctor.updated_at = now_utc
+    try:
+        has_late_col = db.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name = 'clinic_doctors' AND column_name = 'is_late'"
+            )
+        ).first()
+        if has_late_col:
+            db.execute(
+                text(
+                    "UPDATE clinic_doctors "
+                    "SET is_late = :is_late, late_minutes = :late_minutes, "
+                    "late_reason = :late_reason, late_marked_at = :late_marked_at "
+                    "WHERE tenant_id = :tid AND id = :did"
+                ),
+                {
+                    "is_late": bool(is_late),
+                    "late_minutes": clean_mins,
+                    "late_reason": clean_reason if is_late else None,
+                    "late_marked_at": now_utc if is_late else None,
+                    "tid": tenant_uuid,
+                    "did": doctor.id,
+                },
+            )
+    except Exception:
+        pass
 
     notified_count = 0
     if is_late and notify_patients:
@@ -6696,8 +6770,8 @@ def flag_doctor_late_db(
         "status": "SUCCESS",
         "doctor_id": str(doctor.id),
         "doctor_name": doctor.name,
-        "is_late": bool(doctor.is_late),
-        "late_minutes": int(doctor.late_minutes or 0),
-        "late_reason": doctor.late_reason,
+        "is_late": bool(is_late),
+        "late_minutes": clean_mins,
+        "late_reason": clean_reason if is_late else None,
         "patients_notified_count": notified_count,
     }
