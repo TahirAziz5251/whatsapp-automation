@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { WeeklyMatrixCell, WeeklyMatrixColumn, WeeklyMatrixRow } from "./DoctorsTypes";
 
 interface WeeklyAvailabilityMatrixProps {
@@ -32,6 +32,17 @@ export default function WeeklyAvailabilityMatrix({
   filteredDoctorName,
 }: WeeklyAvailabilityMatrixProps) {
   const [selectedCell, setSelectedCell] = useState<WeeklyMatrixCell | null>(null);
+
+  // Keep drill-down synchronized whenever matrix rows or doctor filter changes (no stale cell counts)
+  useEffect(() => {
+    if (!selectedCell) return;
+    const matchedRow = rows.find((r) => r.hour === selectedCell.hour);
+    const matchedCell = matchedRow?.cells.find(
+      (c) => c.date === selectedCell.date && c.hour === selectedCell.hour
+    );
+    setSelectedCell(matchedCell || null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, filteredDoctorName]);
 
   return (
     <section className="bg-gt-surface rounded-xl p-6 border border-gt-line/80 shadow-sm flex flex-col">
@@ -87,15 +98,20 @@ export default function WeeklyAvailabilityMatrix({
                 {row.cells.map((cell) => {
                   const isSelected =
                     selectedCell?.date === cell.date && selectedCell?.hour === cell.hour;
-                  const tooltip =
-                    cell.capacity_slots > 0
-                      ? `${cell.day_short} ${cell.hour_label} - ${cell.label} (${cell.booked_count}/${cell.capacity_slots} booked)`
-                      : `${cell.day_short} ${cell.hour_label} - Off / break`;
+                  const tooltip = cell.outside_schedule
+                    ? `${cell.day_short} ${cell.hour_label} - ${cell.booked_count} walk-in visit(s) outside scheduled shift`
+                    : cell.capacity_slots > 0
+                    ? `${cell.day_short} ${cell.hour_label} - ${cell.label} (${cell.booked_count}/${cell.capacity_slots} booked)`
+                    : `${cell.day_short} ${cell.hour_label} - Off / break`;
                   return (
                     <button
                       key={`${cell.date}-${cell.hour}`}
                       type="button"
-                      onClick={() => setSelectedCell(cell)}
+                      onClick={() =>
+                        setSelectedCell((prev) =>
+                          prev?.date === cell.date && prev?.hour === cell.hour ? null : cell
+                        )
+                      }
                       title={tooltip}
                       aria-label={tooltip}
                       className={`h-9 rounded-lg transition-all cursor-pointer ${getCellStyle(
@@ -118,7 +134,9 @@ export default function WeeklyAvailabilityMatrix({
               {selectedCell.day_name} ({selectedCell.date}) • {selectedCell.hour_label}
             </span>
             <span className="text-gt-muted ml-2">
-              {selectedCell.capacity_slots > 0
+              {selectedCell.outside_schedule
+                ? `${selectedCell.booked_count} walk-in visit(s) (outside scheduled shift)`
+                : selectedCell.capacity_slots > 0
                 ? `${selectedCell.booked_count} booked / ${selectedCell.capacity_slots} slots (${selectedCell.label})`
                 : "Off / no doctor scheduled"}
             </span>
@@ -135,6 +153,7 @@ export default function WeeklyAvailabilityMatrix({
                     {d.booked_count}/{d.capacity_slots}
                   </strong>
                   {d.is_on_break ? " • Break" : ""}
+                  {d.is_late ? ` • Late +${d.late_minutes || 0}m` : ""}
                 </span>
               ))}
             </div>

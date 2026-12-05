@@ -11,6 +11,9 @@ export interface DashboardSummary {
     appointments: number;
     whatsapp_inbox: number;
     follow_ups: number;
+    doctors_active?: number;
+    doctors_total?: number;
+    doctors_alerts?: number;
   };
   doctors_on_duty: Array<{
     id: string;
@@ -20,7 +23,10 @@ export interface DashboardSummary {
     fee_pkr: number;
     is_on_break: boolean;
     break_reason: string | null;
-    duty_status: "AVAILABLE" | "IN_CONSULTATION" | "BREAK" | "OFF_TODAY";
+    is_late?: boolean;
+    late_minutes?: number;
+    late_reason?: string | null;
+    duty_status: "AVAILABLE" | "IN_CONSULTATION" | "BREAK" | "LATE" | "OFF_TODAY";
     duty_label: string;
     active_token: string | null;
     waiting_count: number;
@@ -36,7 +42,7 @@ export interface DashboardSummary {
   };
   needs_attention: Array<{
     id: string;
-    type: "HANDOFF" | "OUTBOX_FAILED" | "LATE_ARRIVAL" | "DOCTOR_BREAK";
+    type: "HANDOFF" | "OUTBOX_FAILED" | "LATE_ARRIVAL" | "DOCTOR_BREAK" | "DOCTOR_LATE";
     severity: "info" | "warn" | "danger" | "progress";
     title: string;
     subtitle: string;

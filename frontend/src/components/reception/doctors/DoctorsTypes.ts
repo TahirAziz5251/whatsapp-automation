@@ -27,6 +27,8 @@ export interface DoctorCardItem {
   free_remaining: number;
   open_slots_unpaused: number;
   next_free_slot?: string | null;
+  next_scheduled_day?: string | null;
+  next_scheduled_slot?: string | null;
   waiting_today: number;
   completed_today: number;
   active_token?: string | null;
@@ -53,6 +55,7 @@ export interface WeeklyMatrixCellDoctor {
   capacity_slots: number;
   is_on_break: boolean;
   is_late: boolean;
+  late_minutes?: number;
 }
 
 export interface WeeklyMatrixCell {
@@ -65,6 +68,7 @@ export interface WeeklyMatrixCell {
   label: string;
   booked_count: number;
   capacity_slots: number;
+  outside_schedule?: boolean;
   doctors: WeeklyMatrixCellDoctor[];
 }
 

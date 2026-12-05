@@ -40,6 +40,21 @@ export default function DoctorStatusCard({
     }
   })();
 
+  const weeklySummary =
+    doctor.weekly_days.length > 0
+      ? `${doctor.weekly_days.map((d) => d.day_short).join(", ")} • ${doctor.weekly_days[0].window}`
+      : "No active schedule";
+
+  const nextAvailabilityText = doctor.next_free_slot
+    ? `Next free ${doctor.next_free_slot}`
+    : doctor.is_on_break
+    ? "Paused on break"
+    : doctor.next_scheduled_day && doctor.next_scheduled_slot
+    ? `Next open ${doctor.next_scheduled_day} ${doctor.next_scheduled_slot}`
+    : doctor.scheduled_today
+    ? "No free slots today"
+    : "Off today";
+
   return (
     <div
       className={`bg-gt-surface rounded-xl p-6 border shadow-sm flex flex-col justify-between transition-all hover:shadow-md ${
@@ -79,6 +94,7 @@ export default function DoctorStatusCard({
 
             <p className="text-[12px] font-medium text-gt-muted mt-0.5 truncate">
               {doctor.specialty} | {doctor.room_number}
+              {doctor.qualification ? ` • ${doctor.qualification}` : ""}
             </p>
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -112,20 +128,19 @@ export default function DoctorStatusCard({
           </div>
         </div>
 
-        {/* Next Free Slot + Schedule Window */}
-        <div className="mb-4 flex items-center justify-between gap-2 text-[12px]">
-          <span className="font-semibold text-gt-primary tabular-nums">
-            {doctor.next_free_slot
-              ? `Next free ${doctor.next_free_slot}`
-              : doctor.is_on_break
-              ? "Paused on break"
-              : doctor.scheduled_today
-              ? "No free slots today"
-              : "Off today"}
-          </span>
-          <span className="text-[11px] text-gt-muted truncate">
-            {doctor.schedule_window}
-          </span>
+        {/* Next Free Slot + DB Weekly Schedule & Fee */}
+        <div className="mb-4 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[12px]">
+            <span className="font-semibold text-gt-primary tabular-nums">
+              {nextAvailabilityText}
+            </span>
+            <span className="text-[11px] font-medium text-gt-muted tabular-nums shrink-0">
+              PKR {doctor.fee_pkr.toLocaleString()}
+            </span>
+          </div>
+          <p className="text-[11px] text-gt-muted truncate" title={weeklySummary}>
+            {doctor.scheduled_today ? `Today: ${doctor.schedule_window}` : weeklySummary}
+          </p>
         </div>
       </div>
 

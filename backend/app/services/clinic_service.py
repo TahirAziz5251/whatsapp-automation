@@ -3167,6 +3167,26 @@ def get_reception_dashboard_summary_db(
                     "action_label": "Broadcast Delay",
                 }
             )
+        if d.get("is_late"):
+            mins = int(d.get("late_minutes") or 0)
+            needs_attention.append(
+                {
+                    "id": f"doc-late-{d['id']}",
+                    "type": "DOCTOR_LATE",
+                    "severity": "warn",
+                    "title": f"Doctor running late (+{mins}m)" if mins > 0 else "Doctor running late",
+                    "subtitle": f"{d['name']} — {d.get('late_reason') or 'Delayed'} ({d['waiting_count']} waiting)",
+                    "doctor_id": d["id"],
+                    "action_label": "Manage Doctors",
+                }
+            )
+
+    doctors_active_count = sum(
+        1 for d in doctors_on_duty if d["duty_status"] in ("AVAILABLE", "IN_CONSULTATION", "LATE")
+    )
+    doctors_alerts_count = sum(
+        1 for d in doctors_on_duty if d.get("is_on_break") or d.get("is_late")
+    )
 
     return {
         "date": today.strftime("%Y-%m-%d"),
@@ -3175,6 +3195,9 @@ def get_reception_dashboard_summary_db(
             "appointments": pending_arrival,
             "whatsapp_inbox": len(paused_convs),
             "follow_ups": follow_up_count,
+            "doctors_active": doctors_active_count,
+            "doctors_total": len(doctors_on_duty),
+            "doctors_alerts": doctors_alerts_count,
         },
         "doctors_on_duty": doctors_on_duty,
         "kpis": {
@@ -6353,6 +6376,19 @@ def get_doctors_availability_db(
                 }
             )
 
+        next_future_day_short = None
+        next_future_slot = None
+        if not open_slots_today and d_scheds:
+            for offset in range(1, 8):
+                fut_date = today + timedelta(days=offset)
+                fut_slots, _ = _compute_slots_for_day(
+                    db, tenant_uuid, d.id, d_scheds, fut_date, now_local
+                )
+                if fut_slots:
+                    next_future_day_short = fut_date.strftime("%a")
+                    next_future_slot = fut_slots[0]
+                    break
+
         doc_branch = branches_by_id.get(str(d.branch_id)) if d.branch_id else branch
         q_row = today_queues.get(str(d.id))
         doctor_cards.append(
@@ -6378,6 +6414,8 @@ def get_doctors_availability_db(
                 "free_remaining": 0 if is_on_break else len(open_slots_today),
                 "open_slots_unpaused": len(open_slots_today),
                 "next_free_slot": None if is_on_break else (open_slots_today[0] if open_slots_today else None),
+                "next_scheduled_day": next_future_day_short,
+                "next_scheduled_slot": next_future_slot,
                 "waiting_today": waiting_today,
                 "completed_today": completed_today,
                 "active_token": (d_consult or d_called).queue_token if (d_consult or d_called) else (q_row.current_serving_token if q_row else None),
@@ -6393,7 +6431,7 @@ def get_doctors_availability_db(
     matrix_doc_ids = {d.id for d in matrix_doctors}
     matrix_doc_by_id = {d.id: d for d in matrix_doctors}
 
-    # Dynamic hour rows derived from ALL active schedules (keeps rows aligned across doctor filter pills)
+    # Contiguous dynamic hour rows derived from ALL active schedules & week bookings
     hours_set = set()
     for s in scheds:
         start_h = s.start_time.hour
@@ -6403,7 +6441,7 @@ def get_doctors_availability_db(
     for a in week_apts:
         if a.slot_time:
             hours_set.add(a.slot_time.hour)
-    sorted_hours = sorted(hours_set) if hours_set else list(range(9, 18))
+    sorted_hours = list(range(min(hours_set), max(hours_set) + 1)) if hours_set else list(range(9, 18))
 
     columns = []
     for idx, dn in enumerate(day_names_ordered):
@@ -6467,13 +6505,18 @@ def get_doctors_availability_db(
                             "capacity_slots": cap_h,
                             "is_on_break": bool(getattr(doc_obj, "is_on_break", False)) if col["is_today"] else False,
                             "is_late": bool(getattr(doc_obj, "is_late", False)) if col["is_today"] else False,
+                            "late_minutes": int(getattr(doc_obj, "late_minutes", 0) or 0) if col["is_today"] else 0,
                         }
                     )
 
             booked_count = len(col_hour_apts)
+            outside_schedule = total_capacity == 0 and booked_count > 0
             if total_capacity == 0 and booked_count == 0:
                 load_level = "OFF"
                 cell_label = "Off"
+            elif outside_schedule:
+                load_level = "BUSY"
+                cell_label = "Walk-in"
             elif all_on_break_today:
                 load_level = "BREAK"
                 cell_label = "Break"
@@ -6500,6 +6543,7 @@ def get_doctors_availability_db(
                     "label": cell_label,
                     "booked_count": booked_count,
                     "capacity_slots": total_capacity,
+                    "outside_schedule": outside_schedule,
                     "doctors": doc_breakdown,
                 }
             )

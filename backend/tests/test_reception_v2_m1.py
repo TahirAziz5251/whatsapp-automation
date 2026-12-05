@@ -922,6 +922,22 @@ def test_m8_doctors_availability_late_break_and_matrix(client):
         assert tariq_card["late_minutes"] == 30
         assert tariq_card["booked_today"] >= 1
 
+        # Verify contiguous hour rows in weekly matrix
+        row_hours = [r["hour"] for r in avail_after_late["weekly_matrix"]["rows"]]
+        assert row_hours == list(range(min(row_hours), max(row_hours) + 1))
+
+        # Verify sidebar_badges & needs_attention surface DOCTOR_LATE cleanly
+        sum_after_late = client.get(
+            "/api/v1/clinic/dashboard-summary",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+        ).json()
+        assert sum_after_late["sidebar_badges"]["doctors_total"] >= 3
+        assert sum_after_late["sidebar_badges"]["doctors_alerts"] >= 1
+        assert any(
+            n["type"] == "DOCTOR_LATE" and n.get("doctor_id") == str(tariq.id)
+            for n in sum_after_late["needs_attention"]
+        )
+
         # Clear late flag
         clr_res = client.post(
             f"/api/v1/clinic/doctors/{tariq.id}/late",

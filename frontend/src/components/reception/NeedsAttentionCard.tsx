@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle, MessageCircle } from "lucide-react";
+import Link from "next/link";
 import type { DashboardSummary } from "@/context/BranchContext";
 
 const BAR_CLASS: Record<string, string> = {
@@ -114,6 +115,15 @@ export default function NeedsAttentionCard({
                     >
                       Broadcast
                     </button>
+                  )}
+
+                  {item.type === "DOCTOR_LATE" && (
+                    <Link
+                      href="/reception/doctors"
+                      className={`px-2 py-1 rounded bg-gt-surface border border-gt-line text-[11px] font-semibold transition-colors ${btn}`}
+                    >
+                      Manage
+                    </Link>
                   )}
 
                   {cleanPhone && (

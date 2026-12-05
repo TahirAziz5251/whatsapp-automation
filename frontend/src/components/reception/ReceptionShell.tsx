@@ -36,7 +36,7 @@ interface NavItem {
   label: string;
   href: string;
   icon: LucideIcon;
-  badgeKey?: "live_queue" | "appointments" | "whatsapp_inbox" | "follow_ups";
+  badgeKey?: "live_queue" | "appointments" | "whatsapp_inbox" | "follow_ups" | "doctors";
   badgeStyle?: string;
   lockedTag?: string;
 }
@@ -86,7 +86,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: "CLINIC",
     items: [
-      { label: "Doctors & Availability", href: "/reception/doctors", icon: Stethoscope },
+      { label: "Doctors & Availability", href: "/reception/doctors", icon: Stethoscope, badgeKey: "doctors" },
       { label: "Services & Fees", href: "/reception/services", icon: Tag },
     ],
   },
@@ -348,15 +348,39 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                     item.href === "/reception"
                       ? pathname === "/reception"
                       : pathname?.startsWith(item.href);
-                  const badgeVal = item.badgeKey
-                    ? formatBadge(summary?.sidebar_badges?.[item.badgeKey])
-                    : null;
+                  const doctorsAlerts = summary?.sidebar_badges?.doctors_alerts || 0;
+                  const doctorsTotal = summary?.sidebar_badges?.doctors_total || 0;
+                  const doctorsActive = summary?.sidebar_badges?.doctors_active || 0;
+                  const badgeVal =
+                    item.badgeKey === "doctors"
+                      ? doctorsAlerts > 0
+                        ? String(doctorsAlerts)
+                        : doctorsTotal > 0
+                        ? `${doctorsActive}/${doctorsTotal}`
+                        : null
+                      : item.badgeKey
+                      ? formatBadge(summary?.sidebar_badges?.[item.badgeKey])
+                      : null;
+                  const resolvedBadgeStyle =
+                    item.badgeKey === "doctors"
+                      ? doctorsAlerts > 0
+                        ? "bg-gt-badge-amber text-gt-badge-amber-ink"
+                        : doctorsActive > 0
+                        ? "bg-gt-success-bg/20 text-gt-branch-1 border border-gt-sidebar-line"
+                        : "bg-gt-sidebar-line/70 text-gt-sidebar-muted"
+                      : item.badgeStyle || "bg-gt-badge-amber text-gt-badge-amber-ink";
 
                   return (
                     <Link
                       key={item.href}
                       href={item.href}
-                      title={isIconOnly ? item.label : undefined}
+                      title={
+                        isIconOnly
+                          ? item.label
+                          : item.badgeKey === "doctors" && doctorsTotal > 0
+                          ? `${doctorsActive} active on duty of ${doctorsTotal}${doctorsAlerts > 0 ? ` (${doctorsAlerts} late/on break)` : ""}`
+                          : undefined
+                      }
                       onClick={() => setMobileOpen(false)}
                       className={`relative flex items-center ${
                         isIconOnly ? "justify-center px-2 py-2.5" : "gap-2.5 px-2.5 py-2"
@@ -372,18 +396,14 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                       )}
                       {badgeVal && !isIconOnly && (
                         <span
-                          className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full tabular-nums ${
-                            item.badgeStyle || "bg-gt-badge-amber text-gt-badge-amber-ink"
-                          }`}
+                          className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full tabular-nums ${resolvedBadgeStyle}`}
                         >
                           {badgeVal}
                         </span>
                       )}
                       {badgeVal && isIconOnly && (
                         <span
-                          className={`absolute top-1 right-1 min-w-[16px] h-4 px-1 text-[9px] font-bold rounded-full flex items-center justify-center tabular-nums ${
-                            item.badgeStyle || "bg-gt-badge-amber text-gt-badge-amber-ink"
-                          }`}
+                          className={`absolute top-1 right-1 min-w-[16px] h-4 px-1 text-[9px] font-bold rounded-full flex items-center justify-center tabular-nums ${resolvedBadgeStyle}`}
                         >
                           {badgeVal}
                         </span>
