@@ -572,6 +572,36 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 9c. Clinic Services & Dynamic Tariffs (Milestone 9 - protected for non-owner runtime DB roles)
+DO $$
+BEGIN
+    CREATE TABLE IF NOT EXISTS clinic_services (
+        tenant_id UUID NOT NULL REFERENCES platform_tenants(id) ON DELETE CASCADE,
+        id UUID NOT NULL DEFAULT gen_random_uuid(),
+        branch_id UUID,
+        service_code VARCHAR(40) NOT NULL,
+        name VARCHAR(150) NOT NULL,
+        category VARCHAR(40) NOT NULL CHECK (category IN ('Consultations', 'Diagnostics', 'Procedures', 'Follow-ups')),
+        doctor_id UUID,
+        department_label VARCHAR(120),
+        duration_minutes INT,
+        standard_fee_pkr NUMERIC(10, 2),
+        follow_up_fee_pkr NUMERIC(10, 2),
+        whatsapp_booking_mode VARCHAR(30) NOT NULL DEFAULT 'ENABLED' CHECK (whatsapp_booking_mode IN ('ENABLED', 'REQUIRES_SLOT', 'WALK_IN_ONLY', 'PAUSED', 'UNPRICED')),
+        preparation_notes TEXT,
+        source_ref VARCHAR(120),
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (tenant_id, id),
+        CONSTRAINT uq_tenant_service_code UNIQUE (tenant_id, service_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_clinic_services_cat ON clinic_services(tenant_id, category);
+EXCEPTION
+    WHEN insufficient_privilege THEN NULL;
+    WHEN OTHERS THEN NULL;
+END $$;
+
 -- 10. Table Privileges & Row-Level Security (RLS) Enforcement (safe if already applied by postgres superuser)
 DO $$
 DECLARE
@@ -585,7 +615,8 @@ DECLARE
         'clinic_doctors',
         'clinic_doctor_schedules',
         'clinic_appointments',
-        'clinic_live_queues'
+        'clinic_live_queues',
+        'clinic_services'
     ];
 BEGIN
     FOREACH tbl IN ARRAY rls_tables LOOP

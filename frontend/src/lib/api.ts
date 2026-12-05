@@ -434,6 +434,86 @@ export const clinicApi = {
       tenantId
     ),
 
+  getServices: (
+    tenantId: string = DEFAULT_TENANT_ID,
+    params?: {
+      branch_id?: string | null;
+      category?: string | null;
+      search?: string | null;
+      include_inactive?: boolean;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.branch_id) q.set("branch_id", params.branch_id);
+    if (params?.category && params.category !== "All") q.set("category", params.category);
+    if (params?.search) q.set("search", params.search);
+    if (params?.include_inactive) q.set("include_inactive", "true");
+    const qs = q.toString() ? `?${q.toString()}` : "";
+    return fetchFromApi<any>(`/clinic/services${qs}`, { method: "GET" }, tenantId);
+  },
+
+  createService: (
+    payload: {
+      name: string;
+      service_code?: string | null;
+      category: string;
+      doctor_id?: string | null;
+      department_label?: string | null;
+      branch_id?: string | null;
+      duration_minutes?: number | null;
+      standard_fee_pkr?: number | null;
+      follow_up_fee_pkr?: number | null;
+      whatsapp_booking_mode?: string | null;
+      preparation_notes?: string | null;
+      is_active?: boolean;
+      staff_user_id?: string | null;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/services`,
+      { method: "POST", body: JSON.stringify(payload) },
+      tenantId
+    ),
+
+  updateService: (
+    serviceId: string,
+    payload: {
+      name?: string;
+      service_code?: string;
+      category?: string;
+      department_label?: string | null;
+      duration_minutes?: number | null;
+      standard_fee_pkr?: number | null;
+      follow_up_fee_pkr?: number | null;
+      whatsapp_booking_mode?: string;
+      preparation_notes?: string | null;
+      is_active?: boolean;
+      admin_approved?: boolean;
+      staff_user_id?: string | null;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/services/${encodeURIComponent(serviceId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+      tenantId
+    ),
+
+  updateTariffPolicy: (
+    payload: {
+      walk_in_surcharge_pkr: number;
+      walk_in_surcharge_note?: string | null;
+      staff_user_id?: string | null;
+    },
+    tenantId: string = DEFAULT_TENANT_ID
+  ) =>
+    fetchFromApi<any>(
+      `/clinic/services/policy`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+      tenantId
+    ),
+
   broadcastDelay: (doctorId: string, delayMinutes: number, reason?: string, tenantId: string = DEFAULT_TENANT_ID) =>
     fetchFromApi("/clinic/queue/delay-broadcast", { method: "POST", body: JSON.stringify({ doctor_id: doctorId, delay_minutes: delayMinutes, reason }) }, tenantId),
 

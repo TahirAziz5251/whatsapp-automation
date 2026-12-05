@@ -1274,9 +1274,34 @@ def get_fees_db(
     if not docs:
         return {"status": "NOT_FOUND", "message": f"No published fee found matching '{doctor_name_or_specialty}'.", "fees": []}
 
+    service_snapshot = get_clinic_services_db(db, tenant_id, include_inactive=False)
+    catalog_services = [
+        {
+            "service_id": item["id"],
+            "service_code": item["service_code"],
+            "name": item["name"],
+            "category": item["category"],
+            "doctor_or_dept": item["doctor_or_dept"],
+            "duration_minutes": item["duration_minutes"],
+            "standard_fee_pkr": item["standard_fee_pkr"],
+            "follow_up_fee_pkr": item["follow_up_fee_pkr"],
+            "whatsapp_booking_mode": item["whatsapp_booking_mode"],
+            "preparation_notes": item["preparation_notes"],
+        }
+        for item in service_snapshot.get("services", [])
+        if item.get("category") != "Consultations"
+    ]
+    doctor_meta_by_id = {
+        item.get("doctor_id"): item
+        for item in service_snapshot.get("services", [])
+        if item.get("doctor_id")
+    }
+
     return {
         "status": "SUCCESS",
         "currency": currency,
+        "walk_in_surcharge_pkr": service_snapshot.get("kpis", {}).get("walk_in_surcharge_pkr", 0.0),
+        "payment_methods": service_snapshot.get("kb_policy", {}).get("payment_methods", []),
         "fees": [
             {
                 "doctor_id": str(d.id),
@@ -1286,9 +1311,13 @@ def get_fees_db(
                 "room_number": d.room_number,
                 "fee_amount": float(d.fee_pkr),
                 "fee_display": f"{currency} {float(d.fee_pkr):,.0f}",
+                "follow_up_fee_pkr": (doctor_meta_by_id.get(str(d.id)) or {}).get("follow_up_fee_pkr"),
+                "service_code": (doctor_meta_by_id.get(str(d.id)) or {}).get("service_code"),
+                "whatsapp_booking_mode": (doctor_meta_by_id.get(str(d.id)) or {}).get("whatsapp_booking_mode", "ENABLED"),
             }
             for d in docs
         ],
+        "catalog_services": catalog_services,
     }
 
 
@@ -6784,4 +6813,938 @@ def flag_doctor_late_db(
         "late_minutes": clean_mins,
         "late_reason": clean_reason if is_late else None,
         "patients_notified_count": notified_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# MILESTONE 9: Dynamic Services, Tariffs & KB Fee Sync (/reception/services)
+# ---------------------------------------------------------------------------
+
+VALID_SERVICE_CATEGORIES = ("Consultations", "Diagnostics", "Procedures", "Follow-ups")
+VALID_WHATSAPP_BOOKING_MODES = ("ENABLED", "REQUIRES_SLOT", "WALK_IN_ONLY", "PAUSED", "UNPRICED")
+
+
+def _has_clinic_services_table(db: Session) -> bool:
+    try:
+        res = db.execute(
+            text(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = 'clinic_services'"
+                ")"
+            )
+        ).scalar()
+        return bool(res)
+    except Exception:
+        return False
+
+
+def _slugify_key(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned or "service"
+
+
+def _extract_kb_payment_methods(kb_docs: List[Dict[str, Any]], t_settings: Dict[str, Any]) -> List[str]:
+    configured = t_settings.get("accepted_payment_methods")
+    if isinstance(configured, list) and configured:
+        return [str(m).strip() for m in configured if str(m).strip()]
+
+    candidates = ["Cash", "Debit/Credit Card", "Credit/Debit Card", "JazzCash", "EasyPaisa", "Bank Transfer"]
+    joined = "\n".join(f"{d.get('title', '')} {d.get('content', '')}" for d in kb_docs)
+    found: List[str] = []
+    joined_low = joined.lower()
+    for method in candidates:
+        if method.lower() in joined_low and method not in found:
+            found.append(method)
+    return found
+
+
+def _extract_kb_diagnostic_items(kb_docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Extracts lab/diagnostic tests and preparation notes strictly from tenant KB docs without inventing fees."""
+    discovered: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for doc in kb_docs:
+        doc_id = doc.get("id")
+        doc_title = str(doc.get("title") or "KB Document")
+        content = str(doc.get("content") or "")
+        if not content:
+            continue
+
+        hours_match = re.search(
+            r"(\d{1,2}:\d{2}\s*(?:AM|PM)\s*(?:to|-)\s*\d{1,2}:\d{2}\s*(?:AM|PM))",
+            content,
+            flags=re.IGNORECASE,
+        )
+        lab_hours = hours_match.group(1) if hours_match else None
+
+        # Look for "<Lab> offers A, B, C, and D ..." phrasing
+        list_matches = re.finditer(
+            r"(?i)(?:diagnostic\s+lab|lab|centre|clinic)\s+offers\s+([^\n.]+?)(?:\s+(?:daily|mon|monday|from|between|with)\b|\.)",
+            content,
+        )
+        prep_sentences = [
+            s.strip()
+            for s in re.split(r"(?<=[.!?])\s+", content.replace("\n", " "))
+            if any(kw in s.lower() for kw in ("fasting", "bladder", "water", "preparation", "overnight", "prior"))
+        ]
+
+        for m in list_matches:
+            raw_list = m.group(1).strip()
+            raw_list = re.sub(r",?\s+and\s+", ", ", raw_list, flags=re.IGNORECASE)
+            parts = [p.strip(" .;:") for p in raw_list.split(",") if p.strip(" .;:")]
+            for idx, test_name in enumerate(parts, start=1):
+                norm_key = _slugify_key(test_name)
+                if not test_name or norm_key in seen_names:
+                    continue
+                seen_names.add(norm_key)
+
+                # Match real prep rules from KB sentences only when test keywords appear
+                t_low = test_name.lower()
+                matched_notes: List[str] = []
+                for sent in prep_sentences:
+                    s_low = sent.lower()
+                    if (
+                        ("lipid" in t_low and "lipid" in s_low)
+                        or (("sugar" in t_low or "fbs" in t_low) and ("blood sugar" in s_low or "fbs" in s_low))
+                        or ("ultrasound" in t_low and "ultrasound" in s_low)
+                    ):
+                        matched_notes.append(sent)
+                if lab_hours:
+                    matched_notes.append(f"Lab hours: {lab_hours}")
+
+                discovered.append(
+                    {
+                        "id": f"kb-{doc_id}-{norm_key}",
+                        "service_code": f"KB-{doc_id}-{idx:02d}",
+                        "name": test_name,
+                        "category": "Diagnostics",
+                        "doctor_id": None,
+                        "doctor_or_dept": "Diagnostic Lab",
+                        "department_label": "Diagnostic Lab",
+                        "qualification": "",
+                        "room_number": "",
+                        "duration_minutes": None,
+                        "standard_fee_pkr": None,
+                        "follow_up_fee_pkr": None,
+                        "whatsapp_booking_mode": "UNPRICED",
+                        "is_active": True,
+                        "source_type": "KB_DISCOVERED",
+                        "source_ref": f"kb-{doc_id}-{norm_key}",
+                        "kb_doc_id": doc_id,
+                        "kb_doc_title": doc_title,
+                        "preparation_notes": " | ".join(matched_notes) if matched_notes else "",
+                        "branch_id": None,
+                        "updated_at": None,
+                    }
+                )
+    return discovered
+
+
+def _load_service_catalog_rows(
+    db: Session,
+    tenant_uuid: uuid.UUID,
+    t_settings: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], Optional[datetime]]:
+    """Loads persisted service rows from clinic_services (if present) and settings['service_catalog']."""
+    rows_by_key: Dict[str, Dict[str, Any]] = {}
+    doctor_meta: Dict[str, Dict[str, Any]] = {}
+    max_updated: Optional[datetime] = None
+
+    def _track_ts(raw_ts: Any):
+        nonlocal max_updated
+        if not raw_ts:
+            return
+        parsed: Optional[datetime] = None
+        if isinstance(raw_ts, datetime):
+            parsed = raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+        elif isinstance(raw_ts, str):
+            try:
+                parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if not parsed.tzinfo:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            except Exception:
+                parsed = None
+        if parsed and (max_updated is None or parsed > max_updated):
+            max_updated = parsed
+
+    # 1. JSONB settings fallback / mirror
+    raw_doc_meta = t_settings.get("doctor_service_meta")
+    if isinstance(raw_doc_meta, dict):
+        for did, meta in raw_doc_meta.items():
+            if isinstance(meta, dict):
+                doctor_meta[str(did)] = dict(meta)
+                _track_ts(meta.get("updated_at"))
+
+    raw_catalog = t_settings.get("service_catalog")
+    if isinstance(raw_catalog, list):
+        for item in raw_catalog:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            iid = str(item.get("id") or "")
+            if not iid:
+                continue
+            _track_ts(item.get("updated_at"))
+            rows_by_key[iid] = dict(item)
+
+    # 2. Normalized clinic_services table (if created by init_db / wa-db-init)
+    if _has_clinic_services_table(db):
+        try:
+            db_rows = db.execute(
+                text(
+                    "SELECT id::text, branch_id::text, service_code, name, category, "
+                    "doctor_id::text, department_label, duration_minutes, "
+                    "standard_fee_pkr::float, follow_up_fee_pkr::float, "
+                    "whatsapp_booking_mode, preparation_notes, source_ref, is_active, updated_at "
+                    "FROM clinic_services WHERE tenant_id = :tid ORDER BY service_code ASC, name ASC"
+                ),
+                {"tid": tenant_uuid},
+            ).mappings().all()
+            for r in db_rows:
+                _track_ts(r.get("updated_at"))
+                src_ref = str(r.get("source_ref") or "")
+                if src_ref.startswith("doctor:") and r.get("doctor_id"):
+                    doctor_meta[str(r["doctor_id"])] = {
+                        "service_code": r["service_code"],
+                        "name": r["name"],
+                        "duration_minutes": r["duration_minutes"],
+                        "follow_up_fee_pkr": r["follow_up_fee_pkr"],
+                        "whatsapp_booking_mode": r["whatsapp_booking_mode"],
+                        "preparation_notes": r["preparation_notes"],
+                        "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+                    }
+                    continue
+                rid = f"srv-{r['id']}"
+                rows_by_key[rid] = {
+                    "id": rid,
+                    "db_id": r["id"],
+                    "branch_id": r["branch_id"],
+                    "service_code": r["service_code"],
+                    "name": r["name"],
+                    "category": r["category"],
+                    "doctor_id": r["doctor_id"],
+                    "doctor_or_dept": r["department_label"] or "Clinic Desk",
+                    "department_label": r["department_label"] or "Clinic Desk",
+                    "duration_minutes": r["duration_minutes"],
+                    "standard_fee_pkr": r["standard_fee_pkr"],
+                    "follow_up_fee_pkr": r["follow_up_fee_pkr"],
+                    "whatsapp_booking_mode": r["whatsapp_booking_mode"],
+                    "preparation_notes": r["preparation_notes"] or "",
+                    "source_ref": src_ref or None,
+                    "is_active": bool(r["is_active"]),
+                    "source_type": "CATALOG",
+                    "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+                }
+        except Exception:
+            pass
+
+    return list(rows_by_key.values()), doctor_meta, max_updated
+
+
+def _format_sync_label(dt_utc: Optional[datetime], tz_obj: Any, now_local: datetime) -> str:
+    if not dt_utc:
+        return "Not recorded"
+    local_dt = dt_utc.astimezone(tz_obj)
+    if local_dt.date() == now_local.date():
+        return f"Today {local_dt.strftime('%I:%M %p').lstrip('0')}"
+    return local_dt.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
+
+
+def get_clinic_services_db(
+    db: Session,
+    tenant_id: str,
+    branch_id: Optional[str] = None,
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    include_inactive: bool = False,
+) -> Dict[str, Any]:
+    """Returns dynamic Services & Fees grounded in clinic_doctors, schedules, clinic_services/settings, and KB."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+
+    _, now_local = _get_tenant_timezone_and_now(db, tenant_id)
+    currency = tenant.currency or "PKR"
+    t_settings = dict(tenant.settings or {})
+    branch_uuid = _safe_parse_uuid(branch_id) if branch_id and branch_id not in ("all", "ALL") else None
+    branch = None
+    if branch_uuid:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid, ClinicBranch.id == branch_uuid)
+            .first()
+        )
+    if not branch:
+        branch = (
+            db.query(ClinicBranch)
+            .filter(ClinicBranch.tenant_id == tenant_uuid)
+            .order_by(ClinicBranch.is_default.desc(), ClinicBranch.created_at.asc())
+            .first()
+        )
+
+    doc_q = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid)
+    if not include_inactive:
+        doc_q = doc_q.filter(ClinicDoctor.is_active == True)
+    if branch_uuid is not None:
+        doc_q = doc_q.filter((ClinicDoctor.branch_id == branch_uuid) | (ClinicDoctor.branch_id == None))
+    doctors = doc_q.order_by(ClinicDoctor.name.asc()).all()
+
+    scheds = (
+        db.query(ClinicDoctorSchedule)
+        .filter(ClinicDoctorSchedule.tenant_id == tenant_uuid, ClinicDoctorSchedule.is_active == True)
+        .all()
+    )
+    sched_duration_by_doc: Dict[uuid.UUID, int] = {}
+    has_sched_by_doc: set[uuid.UUID] = set()
+    for s in scheds:
+        has_sched_by_doc.add(s.doctor_id)
+        if s.doctor_id not in sched_duration_by_doc and s.slot_duration_minutes:
+            sched_duration_by_doc[s.doctor_id] = int(s.slot_duration_minutes)
+
+    catalog_rows, doctor_meta, catalog_max_ts = _load_service_catalog_rows(db, tenant_uuid, t_settings)
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
+    kb_diagnostics = _extract_kb_diagnostic_items(kb_docs)
+    payment_methods = _extract_kb_payment_methods(kb_docs, t_settings)
+
+    all_services: List[Dict[str, Any]] = []
+    max_sync_ts: Optional[datetime] = catalog_max_ts
+
+    def _bump_max_ts(ts_val: Any):
+        nonlocal max_sync_ts
+        if not ts_val:
+            return
+        if isinstance(ts_val, str):
+            try:
+                ts_val = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
+            except Exception:
+                return
+        if isinstance(ts_val, datetime):
+            ts_utc = ts_val if ts_val.tzinfo else ts_val.replace(tzinfo=timezone.utc)
+            if max_sync_ts is None or ts_utc > max_sync_ts:
+                max_sync_ts = ts_utc
+
+    _bump_max_ts(tenant.updated_at)
+
+    # 1. Consultation services directly derived from live clinic_doctors
+    for idx, d in enumerate(doctors, start=1):
+        _bump_max_ts(d.updated_at)
+        meta = doctor_meta.get(str(d.id), {})
+        spec = (d.specialty or "General OPD").strip()
+        default_name = f"{spec} Consultation" if "consultation" not in spec.lower() else spec
+        default_code = f"SRV-CON-{idx:03d}"
+        sched_dur = sched_duration_by_doc.get(d.id)
+        dur = meta.get("duration_minutes") if meta.get("duration_minutes") is not None else sched_dur
+
+        mode = str(meta.get("whatsapp_booking_mode") or "").upper()
+        if mode not in VALID_WHATSAPP_BOOKING_MODES:
+            if not d.is_active:
+                mode = "PAUSED"
+            elif d.id in has_sched_by_doc:
+                mode = "ENABLED"
+            else:
+                mode = "WALK_IN_ONLY"
+
+        kb_matched = [
+            kd["id"]
+            for kd in kb_docs
+            if d.name.lower() in f"{kd['title']} {kd['content']}".lower()
+            or spec.lower() in f"{kd['title']} {kd['content']}".lower()
+        ]
+
+        all_services.append(
+            {
+                "id": f"doc-{d.id}",
+                "doctor_id": str(d.id),
+                "service_code": meta.get("service_code") or default_code,
+                "name": meta.get("name") or default_name,
+                "category": "Consultations",
+                "doctor_or_dept": d.name,
+                "department_label": spec,
+                "qualification": d.qualification or "",
+                "room_number": d.room_number or "",
+                "duration_minutes": int(dur) if dur is not None else None,
+                "standard_fee_pkr": float(d.fee_pkr) if d.fee_pkr is not None else None,
+                "follow_up_fee_pkr": float(meta["follow_up_fee_pkr"]) if meta.get("follow_up_fee_pkr") is not None else None,
+                "whatsapp_booking_mode": mode,
+                "is_active": bool(d.is_active),
+                "source_type": "DOCTOR",
+                "source_ref": f"doctor:{d.id}",
+                "kb_doc_id": kb_matched[0] if kb_matched else None,
+                "preparation_notes": meta.get("preparation_notes") or "",
+                "branch_id": str(d.branch_id) if d.branch_id else None,
+                "updated_at": d.updated_at.isoformat() if d.updated_at else None,
+            }
+        )
+
+    # 2. Custom persisted catalog services (Diagnostics, Procedures, Follow-ups, extra Consultations)
+    overridden_refs: set[str] = set()
+    overridden_names: set[str] = set()
+    for item in catalog_rows:
+        item_branch = item.get("branch_id")
+        if branch_uuid and item_branch and str(item_branch) != str(branch_uuid):
+            continue
+        if not include_inactive and not item.get("is_active", True):
+            continue
+        if item.get("source_ref"):
+            overridden_refs.add(str(item["source_ref"]))
+        overridden_names.add(_slugify_key(str(item.get("name") or "")))
+        _bump_max_ts(item.get("updated_at"))
+        all_services.append(item)
+
+    # 3. Real KB-discovered diagnostic tests (not yet priced in catalog)
+    for kd_item in kb_diagnostics:
+        if kd_item["id"] in overridden_refs or _slugify_key(kd_item["name"]) in overridden_names:
+            continue
+        all_services.append(kd_item)
+
+    # Also inspect latest KB document update timestamp
+    try:
+        kb_ts = db.execute(
+            text("SELECT MAX(updated_at) FROM knowledge_documents WHERE status = 'ACTIVE'")
+        ).scalar()
+        _bump_max_ts(kb_ts)
+    except Exception:
+        pass
+
+    # Compute KPI metrics BEFORE category/search filtering so header cards always show clinic totals
+    active_items = [s for s in all_services if s.get("is_active", True)]
+    whatsapp_synced_count = sum(
+        1
+        for s in active_items
+        if s.get("whatsapp_booking_mode") in ("ENABLED", "REQUIRES_SLOT")
+        and s.get("standard_fee_pkr") is not None
+    )
+    active_doc_fees = [float(d.fee_pkr) for d in doctors if d.is_active and d.fee_pkr is not None]
+    avg_consult_fee = round(sum(active_doc_fees) / len(active_doc_fees)) if active_doc_fees else None
+    opd_depts = {d.specialty.strip() for d in doctors if d.is_active and (d.specialty or "").strip()}
+    walk_in_surcharge = float(t_settings.get("walk_in_surcharge_pkr") or 0)
+    walk_in_surcharge_note = str(
+        t_settings.get("walk_in_surcharge_note")
+        or ("Standard tariff applies" if walk_in_surcharge == 0 else "Priority walk-in surcharge active")
+    )
+
+    category_counts: Dict[str, int] = {"All": len(all_services)}
+    for cat in VALID_SERVICE_CATEGORIES:
+        category_counts[cat] = sum(1 for s in all_services if s.get("category") == cat)
+
+    # Apply optional category + search filtering
+    filtered = all_services
+    if category and category.strip() and category.strip().lower() != "all":
+        cat_clean = category.strip().lower()
+        filtered = [s for s in filtered if (s.get("category") or "").lower() == cat_clean]
+
+    if search and search.strip():
+        q_low = search.strip().lower()
+        filtered = [
+            s
+            for s in filtered
+            if q_low in (s.get("name") or "").lower()
+            or q_low in (s.get("service_code") or "").lower()
+            or q_low in (s.get("doctor_or_dept") or "").lower()
+            or q_low in (s.get("department_label") or "").lower()
+            or q_low in (s.get("category") or "").lower()
+        ]
+
+    return {
+        "currency": currency,
+        "branch": {
+            "id": str(branch.id) if branch else None,
+            "name": branch.name if branch else tenant.name,
+            "code": branch.code if branch else tenant.slug.upper(),
+        },
+        "kpis": {
+            "active_services_count": len(active_items),
+            "whatsapp_synced_count": whatsapp_synced_count,
+            "avg_consultation_fee_pkr": avg_consult_fee,
+            "opd_departments_count": len(opd_depts),
+            "walk_in_surcharge_pkr": walk_in_surcharge,
+            "walk_in_surcharge_note": walk_in_surcharge_note,
+            "last_sync_iso": max_sync_ts.isoformat() if max_sync_ts else None,
+            "last_sync_label": _format_sync_label(max_sync_ts, now_local.tzinfo, now_local),
+            "verified_by_code": branch.code if branch else tenant.slug.upper(),
+        },
+        "category_counts": category_counts,
+        "services": filtered,
+        "doctors_options": [
+            {"id": str(d.id), "name": d.name, "specialty": d.specialty, "fee_pkr": float(d.fee_pkr or 0)}
+            for d in doctors
+        ],
+        "kb_policy": {
+            "payment_methods": payment_methods,
+            "arrival_minutes": int(t_settings.get("arrival_minutes") or 15),
+            "cancellation_window_hours": int(t_settings.get("cancellation_window_hours") or 2),
+            "documents": [
+                {"id": kd["id"], "title": kd["title"], "doc_type": kd["doc_type"], "content": kd["content"]}
+                for kd in kb_docs
+            ],
+        },
+    }
+
+
+def _persist_catalog_service(
+    db: Session,
+    tenant: PlatformTenant,
+    item: Dict[str, Any],
+) -> None:
+    """Writes a catalog item into clinic_services (if present) and platform_tenants.settings['service_catalog']."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    tenant_uuid = tenant.id
+    t_settings = dict(tenant.settings or {})
+    catalog = [dict(x) for x in (t_settings.get("service_catalog") or []) if isinstance(x, dict)]
+    updated_list = [x for x in catalog if str(x.get("id")) != str(item["id"])]
+    updated_list.append(item)
+    t_settings["service_catalog"] = updated_list
+    tenant.settings = t_settings
+    tenant.updated_at = datetime.now(timezone.utc)
+    flag_modified(tenant, "settings")
+
+    if _has_clinic_services_table(db):
+        db_uuid = _safe_parse_uuid(item.get("db_id") or str(item["id"]).replace("srv-", "")) or uuid.uuid4()
+        branch_uuid = _safe_parse_uuid(item.get("branch_id"))
+        doc_uuid = _safe_parse_uuid(item.get("doctor_id"))
+        db.execute(
+            text(
+                "INSERT INTO clinic_services ("
+                "tenant_id, id, branch_id, service_code, name, category, doctor_id, "
+                "department_label, duration_minutes, standard_fee_pkr, follow_up_fee_pkr, "
+                "whatsapp_booking_mode, preparation_notes, source_ref, is_active, updated_at"
+                ") VALUES ("
+                ":tid, :id, :bid, :code, :name, :cat, :did, :dept, :dur, :sfee, :fufee, "
+                ":mode, :prep, :sref, :active, NOW()"
+                ") ON CONFLICT (tenant_id, service_code) DO UPDATE SET "
+                "name = EXCLUDED.name, category = EXCLUDED.category, doctor_id = EXCLUDED.doctor_id, "
+                "department_label = EXCLUDED.department_label, duration_minutes = EXCLUDED.duration_minutes, "
+                "standard_fee_pkr = EXCLUDED.standard_fee_pkr, follow_up_fee_pkr = EXCLUDED.follow_up_fee_pkr, "
+                "whatsapp_booking_mode = EXCLUDED.whatsapp_booking_mode, preparation_notes = EXCLUDED.preparation_notes, "
+                "source_ref = EXCLUDED.source_ref, is_active = EXCLUDED.is_active, updated_at = NOW()"
+            ),
+            {
+                "tid": tenant_uuid,
+                "id": db_uuid,
+                "bid": branch_uuid,
+                "code": item["service_code"],
+                "name": item["name"],
+                "cat": item["category"],
+                "did": doc_uuid,
+                "dept": item.get("department_label") or item.get("doctor_or_dept"),
+                "dur": item.get("duration_minutes"),
+                "sfee": item.get("standard_fee_pkr"),
+                "fufee": item.get("follow_up_fee_pkr"),
+                "mode": item["whatsapp_booking_mode"],
+                "prep": item.get("preparation_notes") or None,
+                "sref": item.get("source_ref"),
+                "active": bool(item.get("is_active", True)),
+            },
+        )
+
+
+def create_clinic_service_db(
+    db: Session,
+    tenant_id: str,
+    payload: Dict[str, Any],
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Creates a new real service tariff in PostgreSQL and syncs it for WhatsApp AI."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+
+    name = str(payload.get("name") or "").strip()
+    if len(name) < 2:
+        raise ValueError("INVALID_SERVICE_NAME")
+
+    category = str(payload.get("category") or "Diagnostics").strip()
+    if category not in VALID_SERVICE_CATEGORIES:
+        raise ValueError("INVALID_SERVICE_CATEGORY")
+
+    std_fee_raw = payload.get("standard_fee_pkr")
+    std_fee: Optional[float] = None
+    if std_fee_raw is not None and str(std_fee_raw).strip() != "":
+        std_fee = round(float(std_fee_raw), 2)
+        if std_fee < 0:
+            raise ValueError("INVALID_FEE_AMOUNT")
+
+    fu_fee_raw = payload.get("follow_up_fee_pkr")
+    fu_fee: Optional[float] = None
+    if fu_fee_raw is not None and str(fu_fee_raw).strip() != "":
+        fu_fee = round(float(fu_fee_raw), 2)
+        if fu_fee < 0:
+            raise ValueError("INVALID_FEE_AMOUNT")
+
+    dur_raw = payload.get("duration_minutes")
+    dur: Optional[int] = None
+    if dur_raw is not None and str(dur_raw).strip() != "":
+        dur = int(dur_raw)
+        if dur <= 0 or dur > 480:
+            raise ValueError("INVALID_DURATION")
+
+    mode = str(payload.get("whatsapp_booking_mode") or ("UNPRICED" if std_fee is None else "ENABLED")).strip().upper()
+    if mode not in VALID_WHATSAPP_BOOKING_MODES:
+        raise ValueError("INVALID_BOOKING_MODE")
+    if std_fee is None and mode in ("ENABLED", "REQUIRES_SLOT"):
+        mode = "UNPRICED"
+
+    raw_code = str(payload.get("service_code") or "").strip().upper()
+    if not raw_code:
+        prefix = {"Consultations": "CON", "Diagnostics": "LAB", "Procedures": "PRC", "Follow-ups": "FUP"}.get(category, "SRV")
+        raw_code = f"SRV-{prefix}-{uuid.uuid4().hex[:4].upper()}"
+
+    existing = get_clinic_services_db(db, tenant_id, include_inactive=True)
+    if any((s.get("service_code") or "").upper() == raw_code for s in existing["services"]):
+        raise ValueError("DUPLICATE_SERVICE_CODE")
+
+    doc_uuid = _safe_parse_uuid(payload.get("doctor_id"))
+    doctor_name = str(payload.get("department_label") or payload.get("doctor_or_dept") or "Clinic Desk").strip()
+    if doc_uuid:
+        doc_obj = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.id == doc_uuid).first()
+        if not doc_obj:
+            raise ValueError("DOCTOR_NOT_FOUND")
+        doctor_name = doc_obj.name
+
+    new_uuid = uuid.uuid4()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    item = {
+        "id": f"srv-{new_uuid}",
+        "db_id": str(new_uuid),
+        "branch_id": str(_safe_parse_uuid(payload.get("branch_id"))) if _safe_parse_uuid(payload.get("branch_id")) else None,
+        "service_code": raw_code,
+        "name": name,
+        "category": category,
+        "doctor_id": str(doc_uuid) if doc_uuid else None,
+        "doctor_or_dept": doctor_name,
+        "department_label": str(payload.get("department_label") or doctor_name).strip(),
+        "duration_minutes": dur,
+        "standard_fee_pkr": std_fee,
+        "follow_up_fee_pkr": fu_fee,
+        "whatsapp_booking_mode": mode,
+        "preparation_notes": str(payload.get("preparation_notes") or "").strip(),
+        "source_ref": str(payload.get("source_ref") or "").strip() or None,
+        "is_active": bool(payload.get("is_active", True)),
+        "source_type": "CATALOG",
+        "updated_at": now_iso,
+    }
+    _persist_catalog_service(db, tenant, item)
+
+    from app.models.communication import TenantAuditEvent
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+            action="SERVICE_CREATED",
+            resource_type="clinic_service",
+            resource_id=item["id"],
+            details={
+                "service_code": raw_code,
+                "name": name,
+                "category": category,
+                "standard_fee_pkr": std_fee,
+                "whatsapp_booking_mode": mode,
+            },
+        )
+    )
+    db.commit()
+    return {"status": "SUCCESS", "service": item}
+
+
+def update_clinic_service_db(
+    db: Session,
+    tenant_id: str,
+    service_id: str,
+    payload: Dict[str, Any],
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Updates an existing consultation doctor tariff, catalog item, or promotes a KB item with real DB pricing."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+
+    # Case 1: Doctor-backed Consultation row ("doc-<uuid>" or direct doctor UUID)
+    raw_doc_str = service_id[4:] if service_id.startswith("doc-") else service_id
+    doc_uuid = _safe_parse_uuid(raw_doc_str)
+    if doc_uuid:
+        doctor = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tenant_uuid, ClinicDoctor.id == doc_uuid).first()
+        if doctor:
+            old_fee = float(doctor.fee_pkr or 0)
+            if payload.get("standard_fee_pkr") is not None and str(payload.get("standard_fee_pkr")).strip() != "":
+                new_fee = round(float(payload["standard_fee_pkr"]), 2)
+                if new_fee < 0:
+                    raise ValueError("INVALID_FEE_AMOUNT")
+                doctor.fee_pkr = new_fee
+            if payload.get("is_active") is not None:
+                doctor.is_active = bool(payload["is_active"])
+            doctor.updated_at = now_utc
+
+            t_settings = dict(tenant.settings or {})
+            doc_meta_map = dict(t_settings.get("doctor_service_meta") or {})
+            existing_meta = dict(doc_meta_map.get(str(doctor.id)) or {})
+
+            if payload.get("name") is not None and str(payload["name"]).strip():
+                existing_meta["name"] = str(payload["name"]).strip()
+            if payload.get("service_code") is not None and str(payload["service_code"]).strip():
+                existing_meta["service_code"] = str(payload["service_code"]).strip().upper()
+            if "follow_up_fee_pkr" in payload:
+                fu_raw = payload["follow_up_fee_pkr"]
+                if fu_raw is None or str(fu_raw).strip() == "":
+                    existing_meta["follow_up_fee_pkr"] = None
+                else:
+                    fu_val = round(float(fu_raw), 2)
+                    if fu_val < 0:
+                        raise ValueError("INVALID_FEE_AMOUNT")
+                    existing_meta["follow_up_fee_pkr"] = fu_val
+            if "duration_minutes" in payload:
+                dur_raw = payload["duration_minutes"]
+                if dur_raw is None or str(dur_raw).strip() == "":
+                    existing_meta["duration_minutes"] = None
+                else:
+                    dur_val = int(dur_raw)
+                    if dur_val <= 0 or dur_val > 480:
+                        raise ValueError("INVALID_DURATION")
+                    existing_meta["duration_minutes"] = dur_val
+            if payload.get("whatsapp_booking_mode"):
+                mode = str(payload["whatsapp_booking_mode"]).strip().upper()
+                if mode not in VALID_WHATSAPP_BOOKING_MODES:
+                    raise ValueError("INVALID_BOOKING_MODE")
+                existing_meta["whatsapp_booking_mode"] = mode
+            if payload.get("preparation_notes") is not None:
+                existing_meta["preparation_notes"] = str(payload["preparation_notes"]).strip()
+            existing_meta["updated_at"] = now_iso
+
+            doc_meta_map[str(doctor.id)] = existing_meta
+            t_settings["doctor_service_meta"] = doc_meta_map
+            tenant.settings = t_settings
+            tenant.updated_at = now_utc
+            flag_modified(tenant, "settings")
+
+            if _has_clinic_services_table(db):
+                svc_code = existing_meta.get("service_code") or f"SRV-CON-{str(doctor.id)[:4].upper()}"
+                svc_name = existing_meta.get("name") or f"{doctor.specialty} Consultation"
+                db.execute(
+                    text(
+                        "INSERT INTO clinic_services ("
+                        "tenant_id, id, branch_id, service_code, name, category, doctor_id, "
+                        "department_label, duration_minutes, standard_fee_pkr, follow_up_fee_pkr, "
+                        "whatsapp_booking_mode, preparation_notes, source_ref, is_active, updated_at"
+                        ") VALUES ("
+                        ":tid, gen_random_uuid(), :bid, :code, :name, 'Consultations', :did, :dept, :dur, "
+                        ":sfee, :fufee, :mode, :prep, :sref, :active, NOW()"
+                        ") ON CONFLICT (tenant_id, service_code) DO UPDATE SET "
+                        "name = EXCLUDED.name, duration_minutes = EXCLUDED.duration_minutes, "
+                        "standard_fee_pkr = EXCLUDED.standard_fee_pkr, follow_up_fee_pkr = EXCLUDED.follow_up_fee_pkr, "
+                        "whatsapp_booking_mode = EXCLUDED.whatsapp_booking_mode, preparation_notes = EXCLUDED.preparation_notes, "
+                        "is_active = EXCLUDED.is_active, updated_at = NOW()"
+                    ),
+                    {
+                        "tid": tenant_uuid,
+                        "bid": doctor.branch_id,
+                        "code": svc_code,
+                        "name": svc_name,
+                        "did": doctor.id,
+                        "dept": doctor.specialty,
+                        "dur": existing_meta.get("duration_minutes"),
+                        "sfee": float(doctor.fee_pkr),
+                        "fufee": existing_meta.get("follow_up_fee_pkr"),
+                        "mode": existing_meta.get("whatsapp_booking_mode") or "ENABLED",
+                        "prep": existing_meta.get("preparation_notes") or None,
+                        "sref": f"doctor:{doctor.id}",
+                        "active": bool(doctor.is_active),
+                    },
+                )
+
+            db.add(
+                TenantAuditEvent(
+                    tenant_id=tenant_uuid,
+                    actor_type="USER",
+                    actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+                    action="SERVICE_FEE_UPDATED",
+                    resource_type="clinic_doctor",
+                    resource_id=str(doctor.id),
+                    details={
+                        "doctor_name": doctor.name,
+                        "old_fee_pkr": old_fee,
+                        "new_fee_pkr": float(doctor.fee_pkr),
+                        "follow_up_fee_pkr": existing_meta.get("follow_up_fee_pkr"),
+                        "whatsapp_booking_mode": existing_meta.get("whatsapp_booking_mode"),
+                        "admin_approved": bool(payload.get("admin_approved", False)),
+                    },
+                )
+            )
+            db.commit()
+            return {"status": "SUCCESS", "service_id": f"doc-{doctor.id}", "doctor_updated": True}
+
+    # Case 2: Existing Catalog entry
+    snapshot = get_clinic_services_db(db, tenant_id, include_inactive=True)
+    target = next((s for s in snapshot["services"] if str(s.get("id")) == service_id), None)
+    if not target:
+        raise ValueError("SERVICE_NOT_FOUND")
+
+    std_fee = target.get("standard_fee_pkr")
+    if "standard_fee_pkr" in payload:
+        sf_raw = payload["standard_fee_pkr"]
+        if sf_raw is None or str(sf_raw).strip() == "":
+            std_fee = None
+        else:
+            std_fee = round(float(sf_raw), 2)
+            if std_fee < 0:
+                raise ValueError("INVALID_FEE_AMOUNT")
+
+    fu_fee = target.get("follow_up_fee_pkr")
+    if "follow_up_fee_pkr" in payload:
+        ff_raw = payload["follow_up_fee_pkr"]
+        if ff_raw is None or str(ff_raw).strip() == "":
+            fu_fee = None
+        else:
+            fu_fee = round(float(ff_raw), 2)
+            if fu_fee < 0:
+                raise ValueError("INVALID_FEE_AMOUNT")
+
+    dur = target.get("duration_minutes")
+    if "duration_minutes" in payload:
+        dr_raw = payload["duration_minutes"]
+        if dr_raw is None or str(dr_raw).strip() == "":
+            dur = None
+        else:
+            dur = int(dr_raw)
+            if dur <= 0 or dur > 480:
+                raise ValueError("INVALID_DURATION")
+
+    cat = str(payload.get("category") or target.get("category") or "Diagnostics").strip()
+    if cat not in VALID_SERVICE_CATEGORIES:
+        raise ValueError("INVALID_SERVICE_CATEGORY")
+
+    mode = str(payload.get("whatsapp_booking_mode") or target.get("whatsapp_booking_mode") or "ENABLED").strip().upper()
+    if mode == "UNPRICED" and std_fee is not None and not payload.get("whatsapp_booking_mode"):
+        mode = "ENABLED"
+    if mode not in VALID_WHATSAPP_BOOKING_MODES:
+        raise ValueError("INVALID_BOOKING_MODE")
+
+    if target.get("source_type") == "KB_DISCOVERED":
+        promoted_uuid = uuid.uuid4()
+        new_id = f"srv-{promoted_uuid}"
+        new_code = str(payload.get("service_code") or f"SRV-LAB-{target.get('kb_doc_id', 0)}-{promoted_uuid.hex[:3].upper()}").strip().upper()
+        item = {
+            "id": new_id,
+            "db_id": str(promoted_uuid),
+            "branch_id": target.get("branch_id"),
+            "service_code": new_code,
+            "name": str(payload.get("name") or target["name"]).strip(),
+            "category": cat,
+            "doctor_id": None,
+            "doctor_or_dept": str(payload.get("department_label") or target.get("department_label") or "Diagnostic Lab").strip(),
+            "department_label": str(payload.get("department_label") or target.get("department_label") or "Diagnostic Lab").strip(),
+            "duration_minutes": dur,
+            "standard_fee_pkr": std_fee,
+            "follow_up_fee_pkr": fu_fee,
+            "whatsapp_booking_mode": mode if std_fee is not None else "UNPRICED",
+            "preparation_notes": str(payload.get("preparation_notes") if payload.get("preparation_notes") is not None else target.get("preparation_notes") or "").strip(),
+            "source_ref": target["id"],
+            "is_active": bool(payload.get("is_active", True)),
+            "source_type": "CATALOG",
+            "updated_at": now_iso,
+        }
+    else:
+        item = {
+            **target,
+            "service_code": str(payload.get("service_code") or target["service_code"]).strip().upper(),
+            "name": str(payload.get("name") or target["name"]).strip(),
+            "category": cat,
+            "doctor_or_dept": str(payload.get("department_label") or target.get("department_label") or target.get("doctor_or_dept") or "Clinic Desk").strip(),
+            "department_label": str(payload.get("department_label") or target.get("department_label") or "Clinic Desk").strip(),
+            "duration_minutes": dur,
+            "standard_fee_pkr": std_fee,
+            "follow_up_fee_pkr": fu_fee,
+            "whatsapp_booking_mode": mode,
+            "preparation_notes": str(payload.get("preparation_notes") if payload.get("preparation_notes") is not None else target.get("preparation_notes") or "").strip(),
+            "is_active": bool(payload.get("is_active") if payload.get("is_active") is not None else target.get("is_active", True)),
+            "source_type": "CATALOG",
+            "updated_at": now_iso,
+        }
+
+    _persist_catalog_service(db, tenant, item)
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+            action="SERVICE_FEE_UPDATED",
+            resource_type="clinic_service",
+            resource_id=item["id"],
+            details={
+                "service_code": item["service_code"],
+                "name": item["name"],
+                "standard_fee_pkr": item["standard_fee_pkr"],
+                "follow_up_fee_pkr": item["follow_up_fee_pkr"],
+                "whatsapp_booking_mode": item["whatsapp_booking_mode"],
+                "admin_approved": bool(payload.get("admin_approved", False)),
+            },
+        )
+    )
+    db.commit()
+    return {"status": "SUCCESS", "service": item, "doctor_updated": False}
+
+
+def update_tariff_policy_db(
+    db: Session,
+    tenant_id: str,
+    walk_in_surcharge_pkr: float,
+    walk_in_surcharge_note: Optional[str] = None,
+    staff_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Updates walk-in surcharge policy inside platform_tenants.settings."""
+    db.execute(text(f"SET app.current_tenant_id = '{tenant_id}'"))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tenant_uuid).first()
+    if not tenant:
+        raise ValueError("TENANT_NOT_FOUND")
+
+    surcharge = round(float(walk_in_surcharge_pkr), 2)
+    if surcharge < 0:
+        raise ValueError("INVALID_FEE_AMOUNT")
+
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.communication import TenantAuditEvent
+
+    t_settings = dict(tenant.settings or {})
+    t_settings["walk_in_surcharge_pkr"] = surcharge
+    t_settings["walk_in_surcharge_note"] = (
+        walk_in_surcharge_note.strip()
+        if walk_in_surcharge_note and walk_in_surcharge_note.strip()
+        else ("Standard tariff applies" if surcharge == 0 else "Walk-in surcharge active")
+    )
+    tenant.settings = t_settings
+    tenant.updated_at = datetime.now(timezone.utc)
+    flag_modified(tenant, "settings")
+
+    db.add(
+        TenantAuditEvent(
+            tenant_id=tenant_uuid,
+            actor_type="USER",
+            actor_id=str(staff_user_id) if staff_user_id else "reception_desk",
+            action="TARIFF_POLICY_UPDATED",
+            resource_type="platform_tenant",
+            resource_id=str(tenant.id),
+            details={
+                "walk_in_surcharge_pkr": surcharge,
+                "walk_in_surcharge_note": t_settings["walk_in_surcharge_note"],
+            },
+        )
+    )
+    db.commit()
+    return {
+        "status": "SUCCESS",
+        "walk_in_surcharge_pkr": surcharge,
+        "walk_in_surcharge_note": t_settings["walk_in_surcharge_note"],
     }

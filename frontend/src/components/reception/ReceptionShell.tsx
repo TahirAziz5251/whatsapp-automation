@@ -12,7 +12,7 @@ import {
   MessageSquare,
   BellRing,
   Stethoscope,
-  Tag,
+  BriefcaseMedical,
   BarChart3,
   Clock,
   HelpCircle,
@@ -87,7 +87,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
     title: "CLINIC",
     items: [
       { label: "Doctors & Availability", href: "/reception/doctors", icon: Stethoscope, badgeKey: "doctors" },
-      { label: "Services & Fees", href: "/reception/services", icon: Tag },
+      { label: "Services & Fees", href: "/reception/services", icon: BriefcaseMedical },
     ],
   },
   {
@@ -196,18 +196,20 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
     pathname === "/reception/live-queue"
       ? "Live Queue Board"
       : pathname === "/reception/appointments"
-      ? "Appointments"
-      : pathname === "/reception/walk-ins"
-      ? "Walk-ins & Check-in"
-      : pathname === "/reception/patients"
-      ? "Patients Directory"
-      : pathname === "/reception/inbox"
-      ? "WhatsApp Inbox"
-      : pathname === "/reception/follow-ups"
-      ? "Follow-ups"
-      : pathname === "/reception/doctors"
-      ? "Doctors & Availability"
-      : "Reception Desk Console";
+        ? "Appointments"
+        : pathname === "/reception/walk-ins"
+          ? "Walk-ins & Check-in"
+          : pathname === "/reception/patients"
+            ? "Patients Directory"
+            : pathname === "/reception/inbox"
+              ? "WhatsApp Inbox"
+              : pathname === "/reception/follow-ups"
+                ? "Follow-ups"
+                : pathname === "/reception/doctors"
+                  ? "Doctors & Availability"
+                  : pathname === "/reception/services"
+                    ? "Services & Fees"
+                    : "Reception Desk Console";
 
   const sidebarContent = (isMobileDrawer: boolean) => {
     const isIconOnly = collapsed && !isMobileDrawer;
@@ -309,9 +311,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                             setBranch(b.id);
                             setSwitcherOpen(false);
                           }}
-                          className={`w-full flex items-center justify-between px-2.5 py-2 rounded-gt-input text-left text-[12px] transition-colors ${
-                            active ? "bg-gt-primary-50 text-gt-primary font-semibold" : "hover:bg-gt-surface-low"
-                          }`}
+                          className={`w-full flex items-center justify-between px-2.5 py-2 rounded-gt-input text-left text-[12px] transition-colors ${active ? "bg-gt-primary-50 text-gt-primary font-semibold" : "hover:bg-gt-surface-low"
+                            }`}
                         >
                           <span className="flex items-center gap-2 min-w-0">
                             <span
@@ -357,8 +358,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                         ? String(doctorsAlerts)
                         : null
                       : item.badgeKey
-                      ? formatBadge(summary?.sidebar_badges?.[item.badgeKey])
-                      : null;
+                        ? formatBadge(summary?.sidebar_badges?.[item.badgeKey])
+                        : null;
                   const resolvedBadgeStyle =
                     item.badgeKey === "doctors"
                       ? "bg-gt-badge-amber text-gt-badge-amber-ink"
@@ -372,17 +373,15 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                         isIconOnly
                           ? item.label
                           : item.badgeKey === "doctors" && doctorsTotal > 0
-                          ? `${doctorsActive} active on duty of ${doctorsTotal}${doctorsAlerts > 0 ? ` (${doctorsAlerts} late/on break)` : ""}`
-                          : undefined
+                            ? `${doctorsActive} active on duty of ${doctorsTotal}${doctorsAlerts > 0 ? ` (${doctorsAlerts} late/on break)` : ""}`
+                            : undefined
                       }
                       onClick={() => setMobileOpen(false)}
-                      className={`relative flex items-center ${
-                        isIconOnly ? "justify-center px-2 py-2.5" : "gap-2.5 px-2.5 py-2"
-                      } rounded-lg text-[14px] transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-gt-sidebar-accent ${
-                        isActive
+                      className={`relative flex items-center ${isIconOnly ? "justify-center px-2 py-2.5" : "gap-2.5 px-2.5 py-2"
+                        } rounded-lg text-[14px] transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-gt-sidebar-accent ${isActive
                           ? "bg-gt-sidebar-active text-white border-l-4 border-gt-sidebar-accent font-semibold"
                           : "text-gt-sidebar-text hover:bg-gt-sidebar-active/60 hover:text-white"
-                      }`}
+                        }`}
                     >
                       <Icon className="w-5 h-5 shrink-0" strokeWidth={1.7} />
                       {!isIconOnly && (
@@ -428,9 +427,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
               >
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
-                    }`}
+                    className={`w-2 h-2 rounded-full shrink-0 ${isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
+                      }`}
                   />
                   <span className="truncate">
                     WhatsApp {branch?.code || "OPD"}{" "}
@@ -445,11 +443,10 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
               <div className="flex items-center justify-between px-2 py-1.5 bg-gt-sidebar rounded-md border border-gt-sidebar-line text-[12px]">
                 <span className="text-gt-sidebar-text">AI Auto-Reply</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums ${
-                    pausedCount > 0
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums ${pausedCount > 0
                       ? "bg-gt-warn-bg text-gt-warn"
                       : "bg-gt-success-bg/20 text-gt-branch-1"
-                  }`}
+                    }`}
                 >
                   {pausedCount > 0 ? `${pausedCount} paused` : "Active"}
                 </span>
@@ -464,18 +461,16 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                 className="p-1 rounded hover:bg-gt-sidebar-active"
               >
                 <span
-                  className={`block w-2 h-2 rounded-full ${
-                    isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
-                  }`}
+                  className={`block w-2 h-2 rounded-full ${isWhatsAppConnected ? "bg-gt-branch-1" : "bg-gt-badge-amber"
+                    }`}
                 />
               </button>
             </div>
           )}
 
           <div
-            className={`flex items-center ${
-              isIconOnly ? "flex-col gap-2" : "justify-between pt-1 px-1"
-            }`}
+            className={`flex items-center ${isIconOnly ? "flex-col gap-2" : "justify-between pt-1 px-1"
+              }`}
           >
             <div className="flex items-center gap-2 min-w-0">
               <div className="w-8 h-8 rounded-full bg-gt-sidebar-active text-white text-[12px] font-bold flex items-center justify-center border border-gt-sidebar-line shrink-0">
@@ -517,9 +512,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
     <div className="min-h-screen bg-gt-canvas text-gt-ink flex">
       {/* Desktop / Tablet Persistent Left Rail */}
       <aside
-        className={`hidden md:block fixed left-0 top-0 bottom-0 z-40 transition-all duration-150 ${
-          collapsed ? "w-[72px]" : "w-[250px]"
-        }`}
+        className={`hidden md:block fixed left-0 top-0 bottom-0 z-40 transition-all duration-150 ${collapsed ? "w-[72px]" : "w-[250px]"
+          }`}
       >
         {sidebarContent(false)}
       </aside>
@@ -539,9 +533,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
 
       {/* Right Main Column */}
       <div
-        className={`flex-1 flex flex-col min-w-0 transition-all duration-150 ${
-          collapsed ? "md:pl-[72px]" : "md:pl-[250px]"
-        }`}
+        className={`flex-1 flex flex-col min-w-0 transition-all duration-150 ${collapsed ? "md:pl-[72px]" : "md:pl-[250px]"
+          }`}
       >
         {/* Fixed Top Bar (64px) + Branch Context Bar (38px) */}
         <header className="sticky top-0 z-30 bg-gt-surface border-b border-gt-line">
@@ -562,16 +555,14 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                     {pageTitle}
                   </span>
                   <span
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
-                      sseConnected
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${sseConnected
                         ? "bg-gt-success-bg text-gt-success"
                         : "bg-gt-warn-bg text-gt-warn"
-                    }`}
+                      }`}
                   >
                     <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        sseConnected ? "bg-gt-success animate-pulse" : "bg-gt-warn"
-                      }`}
+                      className={`w-1.5 h-1.5 rounded-full ${sseConnected ? "bg-gt-success animate-pulse" : "bg-gt-warn"
+                        }`}
                     />
                     {sseConnected ? "Live SSE" : "Reconnecting"}
                   </span>
@@ -591,7 +582,11 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   type="text"
                   value={globalSearch}
                   onChange={(e) => setGlobalSearch(e.target.value)}
-                  placeholder="Search patient, phone or token..."
+                  placeholder={
+                    pathname === "/reception/services"
+                      ? "Search services, codes, doctors..."
+                      : "Search patient, phone or token..."
+                  }
                   className="w-full h-10 pl-9 pr-16 bg-gt-surface-low text-gt-ink text-[14px] rounded-gt-input border border-gt-line focus:outline-none focus:ring-2 focus:ring-gt-focus transition-all"
                 />
                 {globalSearch ? (
@@ -660,11 +655,10 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
               </div>
               {branch && (
                 <span
-                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                    branch.is_open
+                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${branch.is_open
                       ? "bg-gt-success-bg text-gt-success"
                       : "bg-gt-neutral-bg text-gt-neutral"
-                  }`}
+                    }`}
                 >
                   {branch.is_open ? "Open" : branch.status || "Closed"}
                 </span>
@@ -685,19 +679,17 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
                   title="Inspect WhatsApp status or connect via 8-digit pairing code"
                 >
                   <MessageCircle
-                    className={`w-3.5 h-3.5 ${
-                      isWhatsAppConnected ? "text-gt-success" : "text-gt-danger"
-                    }`}
+                    className={`w-3.5 h-3.5 ${isWhatsAppConnected ? "text-gt-success" : "text-gt-danger"
+                      }`}
                   />
                   <span className="text-gt-muted text-[11px] tabular-nums hidden sm:inline">
                     WhatsApp {conn.masked_phone}
                   </span>
                   <span
-                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                      isWhatsAppConnected
+                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${isWhatsAppConnected
                         ? "bg-gt-success-bg text-gt-success"
                         : "bg-gt-danger-bg text-gt-danger"
-                    }`}
+                      }`}
                   >
                     {conn.status}
                   </span>
@@ -750,9 +742,8 @@ export default function ReceptionShell({ children }: { children: React.ReactNode
               <Link
                 key={tab.href}
                 href={tab.href}
-                className={`flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-lg text-[11px] font-medium ${
-                  active ? "text-gt-primary font-semibold" : "text-gt-muted"
-                }`}
+                className={`flex flex-col items-center justify-center gap-0.5 px-3 py-1 rounded-lg text-[11px] font-medium ${active ? "text-gt-primary font-semibold" : "text-gt-muted"
+                  }`}
               >
                 <Icon className="w-5 h-5" strokeWidth={1.7} />
                 <span>{tab.label}</span>

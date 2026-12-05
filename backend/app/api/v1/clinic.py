@@ -53,6 +53,10 @@ from app.services.clinic_service import (
     request_whatsapp_pairing_code_db,
     get_doctors_availability_db,
     flag_doctor_late_db,
+    get_clinic_services_db,
+    create_clinic_service_db,
+    update_clinic_service_db,
+    update_tariff_policy_db,
 )
 from app.services.clinic_event_broadcaster import broadcaster
 
@@ -171,6 +175,43 @@ class DoctorLateRequest(BaseModel):
     delay_minutes: int = Field(15, ge=0, le=180)
     reason: Optional[str] = None
     notify_patients: bool = False
+    staff_user_id: Optional[str] = None
+
+
+class ClinicServiceCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    service_code: Optional[str] = Field(None, max_length=40)
+    category: str = Field("Diagnostics")
+    doctor_id: Optional[str] = None
+    department_label: Optional[str] = Field(None, max_length=120)
+    branch_id: Optional[str] = None
+    duration_minutes: Optional[int] = Field(None, ge=1, le=480)
+    standard_fee_pkr: Optional[float] = Field(None, ge=0)
+    follow_up_fee_pkr: Optional[float] = Field(None, ge=0)
+    whatsapp_booking_mode: Optional[str] = None
+    preparation_notes: Optional[str] = Field(None, max_length=1000)
+    is_active: bool = True
+    staff_user_id: Optional[str] = None
+
+
+class ClinicServiceUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=150)
+    service_code: Optional[str] = Field(None, max_length=40)
+    category: Optional[str] = None
+    department_label: Optional[str] = Field(None, max_length=120)
+    duration_minutes: Optional[int] = Field(None, ge=1, le=480)
+    standard_fee_pkr: Optional[float] = Field(None, ge=0)
+    follow_up_fee_pkr: Optional[float] = Field(None, ge=0)
+    whatsapp_booking_mode: Optional[str] = None
+    preparation_notes: Optional[str] = Field(None, max_length=1000)
+    is_active: Optional[bool] = None
+    admin_approved: bool = False
+    staff_user_id: Optional[str] = None
+
+
+class TariffPolicyUpdateRequest(BaseModel):
+    walk_in_surcharge_pkr: float = Field(0, ge=0)
+    walk_in_surcharge_note: Optional[str] = Field(None, max_length=200)
     staff_user_id: Optional[str] = None
 
 class DelayBroadcastRequest(BaseModel):
@@ -1133,5 +1174,126 @@ async def flag_clinic_doctor_late(
         event_type="DOCTOR_STATUS_UPDATED",
         data=result,
     )
+    return result
+
+
+@router.get("/services")
+def get_clinic_services(
+    branch_id: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    include_inactive: bool = Query(False),
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 9: Dynamic clinic service catalog, consultation tariffs, KB diagnostics, and payment policies."""
+    try:
+        return get_clinic_services_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            branch_id=branch_id,
+            category=category,
+            search=search,
+            include_inactive=include_inactive,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code == "TENANT_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+
+@router.post("/services", status_code=201)
+async def create_clinic_service(
+    payload: ClinicServiceCreateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 9: Creates a persisted clinic service tariff synced to WhatsApp AI quotes."""
+    try:
+        result = create_clinic_service_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            payload=payload.model_dump(),
+            staff_user_id=payload.staff_user_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code in ("TENANT_NOT_FOUND", "DOCTOR_NOT_FOUND"):
+            raise HTTPException(status_code=404, detail=code)
+        if code == "DUPLICATE_SERVICE_CODE":
+            raise HTTPException(status_code=409, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="SERVICES_UPDATED",
+        data=result.get("service") or result,
+    )
+    return result
+
+
+@router.patch("/services/policy")
+async def update_clinic_tariff_policy(
+    payload: TariffPolicyUpdateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 9: Updates walk-in surcharge policy inside PostgreSQL tenant settings."""
+    try:
+        result = update_tariff_policy_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            walk_in_surcharge_pkr=payload.walk_in_surcharge_pkr,
+            walk_in_surcharge_note=payload.walk_in_surcharge_note,
+            staff_user_id=payload.staff_user_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code == "TENANT_NOT_FOUND":
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="SERVICES_UPDATED",
+        data=result,
+    )
+    return result
+
+
+@router.patch("/services/{service_id}")
+async def update_clinic_service(
+    service_id: str,
+    payload: ClinicServiceUpdateRequest,
+    x_tenant_id: str = Header(..., alias="X-Tenant-ID"),
+    db: Session = Depends(get_tenant_db),
+):
+    """Milestone 9: Updates consultation/catalog service fees and WhatsApp AI booking rules in PostgreSQL."""
+    try:
+        result = update_clinic_service_db(
+            db=db,
+            tenant_id=x_tenant_id,
+            service_id=service_id,
+            payload=payload.model_dump(exclude_unset=True),
+            staff_user_id=payload.staff_user_id,
+        )
+    except ValueError as e:
+        code = str(e)
+        if code in ("TENANT_NOT_FOUND", "SERVICE_NOT_FOUND", "DOCTOR_NOT_FOUND"):
+            raise HTTPException(status_code=404, detail=code)
+        raise HTTPException(status_code=400, detail=code)
+
+    await broadcaster.broadcast(
+        tenant_id=x_tenant_id,
+        event_type="SERVICES_UPDATED",
+        data=result,
+    )
+    if result.get("doctor_updated"):
+        await broadcaster.broadcast(
+            tenant_id=x_tenant_id,
+            event_type="DOCTOR_STATUS_UPDATED",
+            data=result,
+        )
     return result
 

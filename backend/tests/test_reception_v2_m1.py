@@ -993,3 +993,136 @@ def test_m8_doctors_availability_late_break_and_matrix(client):
             pass
         db.commit()
         db.close()
+
+
+def test_m9_services_fees_kb_and_whatsapp_sync(client):
+    """Milestone 9: Dynamic DB consultation fees, zero-hallucination KB diagnostics, CRUD + AI get_fees sync."""
+    from copy import deepcopy
+    from sqlalchemy.orm.attributes import flag_modified
+    from app.models.clinic import ClinicDoctor
+    from app.models.tenant import PlatformTenant
+    from app.services.clinic_service import get_fees_db
+
+    db = SessionLocal()
+    db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+    tid = uuid.UUID(ALPHA_TENANT_ID)
+    tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tid).first()
+    orig_settings = deepcopy(tenant.settings or {})
+
+    doc = (
+        db.query(ClinicDoctor)
+        .filter(ClinicDoctor.tenant_id == tid, ClinicDoctor.is_active == True)
+        .order_by(ClinicDoctor.name.asc())
+        .first()
+    )
+    assert doc is not None
+    orig_doc_fee = float(doc.fee_pkr)
+    test_code = f"SRV-TEST-{uuid.uuid4().hex[:4].upper()}"
+    created_service_id = None
+
+    try:
+        # 1. Verify baseline GET /api/v1/clinic/services returns DB doctors + KB diagnostics with NO hallucinated prices
+        res = client.get("/api/v1/clinic/services", headers={"X-Tenant-ID": ALPHA_TENANT_ID})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["currency"] == "PKR"
+        assert data["kpis"]["avg_consultation_fee_pkr"] == 2100
+        assert data["kpis"]["opd_departments_count"] >= 3
+        assert len(data["kb_policy"]["payment_methods"]) >= 3
+
+        consult_rows = [s for s in data["services"] if s["category"] == "Consultations"]
+        assert len(consult_rows) >= 3
+        ayesha = next((s for s in consult_rows if "Ayesha" in s["doctor_or_dept"]), None)
+        assert ayesha is not None
+        assert ayesha["standard_fee_pkr"] == 1800.0
+        assert ayesha["duration_minutes"] == 15
+
+        # KB-discovered diagnostics must preserve NULL standard_fee_pkr instead of inventing fake fees
+        kb_diags = [s for s in data["services"] if s.get("source_type") == "KB_DISCOVERED"]
+        assert any("CBC" in s["name"] for s in kb_diags)
+        for kd in kb_diags:
+            assert kd["standard_fee_pkr"] is None
+            assert kd["whatsapp_booking_mode"] == "UNPRICED"
+
+        # 2. Create a real service via POST /api/v1/clinic/services and confirm WhatsApp AI get_fees_db sync
+        create_res = client.post(
+            "/api/v1/clinic/services",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "name": "M9 Verification Echo Test",
+                "service_code": test_code,
+                "category": "Diagnostics",
+                "department_label": "Cardiology Lab",
+                "duration_minutes": 25,
+                "standard_fee_pkr": 4200,
+                "follow_up_fee_pkr": 0,
+                "whatsapp_booking_mode": "REQUIRES_SLOT",
+                "preparation_notes": "Bring prior ECG report if available",
+                "is_active": True,
+            },
+        )
+        assert create_res.status_code == 201
+        created_service_id = create_res.json()["service"]["id"]
+
+        fees_snapshot = get_fees_db(db, ALPHA_TENANT_ID)
+        assert any(
+            cs["service_code"] == test_code and cs["standard_fee_pkr"] == 4200.0
+            for cs in fees_snapshot.get("catalog_services", [])
+        )
+
+        # 3. Update Doctor Consultation fee via PATCH and confirm clinic_doctors & get_fees_db update live
+        patch_doc = client.patch(
+            f"/api/v1/clinic/services/doc-{doc.id}",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={
+                "standard_fee_pkr": orig_doc_fee + 200,
+                "follow_up_fee_pkr": 900,
+                "admin_approved": True,
+            },
+        )
+        assert patch_doc.status_code == 200
+
+        db.expire_all()
+        fees_after = get_fees_db(db, ALPHA_TENANT_ID)
+        matched_doc_fee = next(f for f in fees_after["fees"] if f["doctor_id"] == str(doc.id))
+        assert matched_doc_fee["fee_amount"] == orig_doc_fee + 200
+        assert matched_doc_fee["follow_up_fee_pkr"] == 900.0
+
+        # 4. Update walk-in surcharge policy via PATCH /api/v1/clinic/services/policy
+        pol_res = client.patch(
+            "/api/v1/clinic/services/policy",
+            headers={"X-Tenant-ID": ALPHA_TENANT_ID},
+            json={"walk_in_surcharge_pkr": 300, "walk_in_surcharge_note": "Priority counter surcharge"},
+        )
+        assert pol_res.status_code == 200
+        assert pol_res.json()["walk_in_surcharge_pkr"] == 300.0
+    finally:
+        db.expire_all()
+        db.execute(text(f"SET app.current_tenant_id = '{ALPHA_TENANT_ID}'"))
+        restore_doc = db.query(ClinicDoctor).filter(ClinicDoctor.tenant_id == tid, ClinicDoctor.id == doc.id).first()
+        if restore_doc:
+            restore_doc.fee_pkr = orig_doc_fee
+        restore_tenant = db.query(PlatformTenant).filter(PlatformTenant.id == tid).first()
+        if restore_tenant:
+            restore_tenant.settings = orig_settings
+            flag_modified(restore_tenant, "settings")
+        try:
+            db.execute(
+                text(
+                    "DELETE FROM clinic_services WHERE tenant_id = :tid "
+                    "AND (service_code = :code OR source_ref = :sref)"
+                ),
+                {"tid": tid, "code": test_code, "sref": f"doctor:{doc.id}"},
+            )
+        except Exception:
+            pass
+        resource_ids = [str(doc.id), str(tid)]
+        if created_service_id:
+            resource_ids.append(created_service_id)
+        db.query(TenantAuditEvent).filter(
+            TenantAuditEvent.tenant_id == tid,
+            TenantAuditEvent.resource_id.in_(resource_ids),
+            TenantAuditEvent.action.in_(["SERVICE_CREATED", "SERVICE_FEE_UPDATED", "TARIFF_POLICY_UPDATED"]),
+        ).delete(synchronize_session=False)
+        db.commit()
+        db.close()

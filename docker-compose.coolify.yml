@@ -356,6 +356,29 @@ services:
             CONSTRAINT fk_clinic_queue_doctor FOREIGN KEY (tenant_id, doctor_id) REFERENCES clinic_doctors(tenant_id, id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS clinic_services (
+            tenant_id UUID NOT NULL REFERENCES platform_tenants(id) ON DELETE CASCADE,
+            id UUID NOT NULL DEFAULT gen_random_uuid(),
+            branch_id UUID,
+            service_code VARCHAR(40) NOT NULL,
+            name VARCHAR(150) NOT NULL,
+            category VARCHAR(40) NOT NULL CHECK (category IN ('Consultations', 'Diagnostics', 'Procedures', 'Follow-ups')),
+            doctor_id UUID,
+            department_label VARCHAR(120),
+            duration_minutes INT,
+            standard_fee_pkr NUMERIC(10, 2),
+            follow_up_fee_pkr NUMERIC(10, 2),
+            whatsapp_booking_mode VARCHAR(30) NOT NULL DEFAULT 'ENABLED' CHECK (whatsapp_booking_mode IN ('ENABLED', 'REQUIRES_SLOT', 'WALK_IN_ONLY', 'PAUSED', 'UNPRICED')),
+            preparation_notes TEXT,
+            source_ref VARCHAR(120),
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ DEFAULT NOW(),
+            updated_at TIMESTAMPTZ DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, id),
+            CONSTRAINT uq_tenant_service_code UNIQUE (tenant_id, service_code)
+        );
+        CREATE INDEX IF NOT EXISTS idx_clinic_services_cat ON clinic_services(tenant_id, category);
+
         -- Seed Doctors (under tenant RLS context in case policies already exist)
         SET app.current_tenant_id = '11111111-1111-1111-1111-111111111111';
         INSERT INTO clinic_doctors (tenant_id, id, name, specialty, qualification, fee_pkr, room_number)
@@ -505,6 +528,13 @@ services:
         ALTER TABLE clinic_live_queues FORCE ROW LEVEL SECURITY;
         DROP POLICY IF EXISTS tenant_isolation_clinic_live_queues ON clinic_live_queues;
         CREATE POLICY tenant_isolation_clinic_live_queues ON clinic_live_queues FOR ALL
+            USING (tenant_id = (NULLIF(current_setting('app.current_tenant_id', true), ''))::uuid)
+            WITH CHECK (tenant_id = (NULLIF(current_setting('app.current_tenant_id', true), ''))::uuid);
+
+        ALTER TABLE clinic_services ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE clinic_services FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS tenant_isolation_clinic_services ON clinic_services;
+        CREATE POLICY tenant_isolation_clinic_services ON clinic_services FOR ALL
             USING (tenant_id = (NULLIF(current_setting('app.current_tenant_id', true), ''))::uuid)
             WITH CHECK (tenant_id = (NULLIF(current_setting('app.current_tenant_id', true), ''))::uuid);
 

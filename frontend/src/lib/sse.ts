@@ -64,6 +64,7 @@ export function useClinicSSE(
       "QUEUE_UPDATED",
       "BRANCH_UPDATED",
       "CHANNEL_UPDATED",
+      "SERVICES_UPDATED",
     ];
 
     events.forEach((eventName) => {
