@@ -35,6 +35,12 @@ export interface DoctorCardItem {
   schedule_window: string;
   scheduled_today: boolean;
   weekly_days: DoctorWeeklyDay[];
+  kb_grounded?: boolean;
+  kb_matched_docs?: Array<{
+    id: number;
+    title: string;
+    doc_type: string;
+  }>;
 }
 
 export interface WeeklyMatrixColumn {

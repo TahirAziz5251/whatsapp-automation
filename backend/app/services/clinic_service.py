@@ -6371,6 +6371,7 @@ def get_doctors_availability_db(
     day_abbr = {"Monday": "Mon", "Tuesday": "Tue", "Wednesday": "Wed", "Thursday": "Thu", "Friday": "Fri", "Saturday": "Sat", "Sunday": "Sun"}
     today_weekday = today.strftime("%A").lower()
     late_map = _get_doctors_late_state_map(db, tenant_uuid, now_local)
+    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
 
     doctor_cards: List[Dict[str, Any]] = []
     for d in doctors:
@@ -6441,16 +6442,24 @@ def get_doctors_availability_db(
 
         doc_branch = branches_by_id.get(str(d.branch_id)) if d.branch_id else branch
         q_row = today_queues.get(str(d.id))
+        doc_name_low = (d.name or "").strip().lower()
+        doc_spec_low = (d.specialty or "").strip().lower()
+        matched_kb = [
+            {"id": kd["id"], "title": kd["title"], "doc_type": kd["doc_type"]}
+            for kd in kb_docs
+            if (doc_name_low and doc_name_low in f"{kd['title']} {kd['content']}".lower())
+            or (doc_spec_low and doc_spec_low in f"{kd['title']} {kd['content']}".lower())
+        ]
         doctor_cards.append(
             {
                 "id": str(d.id),
                 "name": d.name,
                 "specialty": d.specialty,
                 "qualification": d.qualification or "",
-                "room_number": d.room_number or "Cabin",
+                "room_number": d.room_number or "",
                 "fee_pkr": float(d.fee_pkr or 0),
                 "branch_id": str(d.branch_id) if d.branch_id else (str(branch.id) if branch else None),
-                "branch_code": doc_branch.code if doc_branch else "OPD",
+                "branch_code": doc_branch.code if doc_branch else "",
                 "branch_color": doc_branch.color_hex if doc_branch else "#34D399",
                 "duty_status": duty_status,
                 "duty_label": duty_label,
@@ -6472,6 +6481,8 @@ def get_doctors_availability_db(
                 "schedule_window": sched_win,
                 "scheduled_today": bool(d_today_scheds),
                 "weekly_days": weekly_days,
+                "kb_grounded": len(matched_kb) > 0,
+                "kb_matched_docs": matched_kb,
             }
         )
 
@@ -6491,7 +6502,7 @@ def get_doctors_availability_db(
     for a in week_apts:
         if a.slot_time:
             hours_set.add(a.slot_time.hour)
-    sorted_hours = list(range(min(hours_set), max(hours_set) + 1)) if hours_set else list(range(9, 18))
+    sorted_hours = list(range(min(hours_set), max(hours_set) + 1)) if hours_set else []
 
     columns = []
     for idx, dn in enumerate(day_names_ordered):
@@ -6600,7 +6611,6 @@ def get_doctors_availability_db(
             )
         rows.append({"hour": hour, "hour_label": hour_label, "cells": cells})
 
-    kb_docs = _load_active_kb_docs_for_tenant(db, tenant)
     t_settings = (tenant.settings or {}) if tenant else {}
     active_on_duty_count = sum(
         1 for dc in doctor_cards if dc["duty_status"] in ("AVAILABLE", "IN_CONSULTATION", "LATE")
@@ -6612,9 +6622,9 @@ def get_doctors_availability_db(
         "week_range_label": f"{week_start.strftime('%d %b')} - {week_end.strftime('%d %b %Y')}",
         "branch": {
             "id": str(branch.id) if branch else None,
-            "name": branch.name if branch else "Main Branch",
-            "code": branch.code if branch else "OPD",
-            "hours_label": branch.hours_label if branch else "09:00 AM - 08:00 PM",
+            "name": branch.name if branch else (tenant.name if tenant else ""),
+            "code": branch.code if branch else "",
+            "hours_label": branch.hours_label if branch else "",
         },
         "active_on_duty_count": active_on_duty_count,
         "total_doctors_count": len(doctor_cards),

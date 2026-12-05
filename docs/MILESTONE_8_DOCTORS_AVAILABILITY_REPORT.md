@@ -29,7 +29,7 @@
   - Added `_count_schedule_slots_in_hour` and **`get_doctors_availability_db`**:
     - Computes real per-doctor `booked_today`, remaining open slots (`free_remaining` via `_compute_slots_for_day`, or `0` while `is_on_break`), `next_free_slot`, cross-week `next_scheduled_day` / `next_scheduled_slot` (so off-days like weekends show exact next open shift), `duty_status` (`BREAK`, `IN_CONSULTATION`, `LATE`, `AVAILABLE`, `OFF_TODAY`), `schedule_window`, and `weekly_days`.
     - Builds contiguous dynamic `weekly_matrix` (`Mon`–`Sun` for the current local week × contiguous hourly rows derived from active `clinic_doctor_schedules` and week `clinic_appointments`, excluding `CANCELLED`/`NO_SHOW`), computing exact per-cell `booked_count` vs `capacity_slots`, `outside_schedule` walk-in flag, `load_level` (`BOOKED`, `BUSY`, `LIGHT`, `BREAK`, `OFF`), and per-doctor cell breakdown. Supports `doctor_id` filtering.
-    - Grounds `kb_policy` using `_load_active_kb_docs_for_tenant` (`knowledge_documents`) and `platform_tenants.settings`.
+    - Grounds `kb_policy` and per-doctor `kb_grounded` / `kb_matched_docs` strictly from `_load_active_kb_docs_for_tenant` (`knowledge_documents`) and `platform_tenants.settings`; returns `[]` for `weekly_matrix.rows` when no schedules/appointments exist (zero static dummy rows or fallback branch/hours/reason strings).
   - Added **`flag_doctor_late_db`**: persists late state/minutes/reason, optionally enqueues consent-checked WhatsApp delay alerts (`TenantOutboxMessage` preferring `alpha-clinic`), and logs `DOCTOR_LATE_UPDATED` to `TenantAuditEvent`.
 - [`backend/app/api/v1/clinic.py`](file:///d:/AI-Automation/backend/app/api/v1/clinic.py):
   - Added `DoctorLateRequest`, `GET /api/v1/clinic/doctors/availability`, and `POST /api/v1/clinic/doctors/{doctor_id}/late` (broadcasting `DOCTOR_STATUS_UPDATED` via SSE).
@@ -53,6 +53,6 @@
 
 | Check | Result |
 | --- | --- |
-| `python -m pytest backend/tests/test_reception_v2_m1.py -v` | **11 passed, 0 failed** (`10.40s`, including `test_m8_doctors_availability_late_break_and_matrix`) |
+| `python -m pytest backend/tests/test_reception_v2_m1.py -v` | **11 passed, 0 failed** (`8.50s`, including `test_m8_doctors_availability_late_break_and_matrix` with `kb_grounded` check) |
 | `npx --prefix frontend tsc --noEmit -p frontend/tsconfig.json` | **Exit code 0** |
-| `NEXT_DIST_DIR=.next-verify npx --prefix frontend next build frontend` | **15/15 routes compiled**, `/reception/doctors` (`8.84 kB`, `99.1 kB` First Load JS) |
+| `NEXT_DIST_DIR=.next-verify npx --prefix frontend next build frontend` | **15/15 routes compiled**, `/reception/doctors` (`8.95 kB`, `99.2 kB` First Load JS) |

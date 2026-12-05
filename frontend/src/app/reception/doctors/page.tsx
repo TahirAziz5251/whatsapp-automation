@@ -161,11 +161,11 @@ export default function ReceptionDoctorsPage() {
     }
   };
 
-  const branchSubtitle = data?.branch
-    ? `${data.branch.name} (${data.branch.code})`
-    : context?.active_branch
-    ? `${context.active_branch.name} (${context.active_branch.code})`
-    : "Main Branch";
+  const branchSubtitle = data?.branch?.name
+    ? `${data.branch.name}${data.branch.code ? ` (${data.branch.code})` : ""}`
+    : context?.active_branch?.name
+    ? `${context.active_branch.name}${context.active_branch.code ? ` (${context.active_branch.code})` : ""}`
+    : context?.tenant?.name || "";
 
   return (
     <div className="space-y-5 pb-8">

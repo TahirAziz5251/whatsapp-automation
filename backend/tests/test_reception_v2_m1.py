@@ -917,6 +917,8 @@ def test_m8_doctors_availability_late_break_and_matrix(client):
         assert tariq_card["is_late"] is True
         assert tariq_card["late_minutes"] == 30
         assert tariq_card["booked_today"] >= 1
+        assert tariq_card["kb_grounded"] is True
+        assert len(tariq_card["kb_matched_docs"]) >= 1
 
         # Verify contiguous hour rows in weekly matrix
         row_hours = [r["hour"] for r in avail_after_late["weekly_matrix"]["rows"]]

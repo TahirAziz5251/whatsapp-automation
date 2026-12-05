@@ -24,13 +24,13 @@ export function FlagLateModal({
   onSubmit,
 }: LateModalProps) {
   const [minutes, setMinutes] = useState<number>(30);
-  const [reason, setReason] = useState<string>("Delayed in ward round / traffic");
+  const [reason, setReason] = useState<string>("");
   const [notifyPatients, setNotifyPatients] = useState<boolean>(true);
 
   useEffect(() => {
     if (!doctor) return;
     setMinutes(doctor.late_minutes > 0 ? doctor.late_minutes : 30);
-    setReason(doctor.late_reason || "Delayed in ward round / traffic");
+    setReason(doctor.late_reason || "");
     setNotifyPatients(true);
   }, [doctor]);
 
@@ -90,13 +90,13 @@ export function FlagLateModal({
 
         <div className="space-y-1.5">
           <label className="text-[12px] font-semibold text-gt-ink block">
-            Reason (logged for front desk &amp; alerts)
+            Reason (optional, logged for front desk &amp; alerts)
           </label>
           <input
             type="text"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="e.g. Ward round / emergency procedure"
+            placeholder="Optional reason (e.g., Ward round / Traffic)"
             className="w-full h-9 px-3 rounded-gt-input border border-gt-line bg-gt-surface text-[13px] text-gt-ink focus:outline-none focus:ring-2 focus:ring-gt-primary/25 focus:border-gt-primary"
           />
         </div>

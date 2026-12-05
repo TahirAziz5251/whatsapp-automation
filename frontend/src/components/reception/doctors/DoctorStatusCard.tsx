@@ -120,8 +120,12 @@ export default function DoctorStatusCard({
               </div>
               <div className="flex items-center gap-1.5 text-[12px] text-gt-muted mt-0.5 truncate">
                 <span className="truncate">{doctor.specialty}</span>
-                <span>•</span>
-                <span className="font-semibold text-gt-ink shrink-0">{doctor.room_number}</span>
+                {doctor.room_number && (
+                  <>
+                    <span>•</span>
+                    <span className="font-semibold text-gt-ink shrink-0">{doctor.room_number}</span>
+                  </>
+                )}
               </div>
             </div>
           </button>
@@ -175,6 +179,14 @@ export default function DoctorStatusCard({
             </span>
             <span className="tabular-nums font-medium shrink-0">
               PKR {doctor.fee_pkr.toLocaleString()}
+              {doctor.kb_grounded && (
+                <span
+                  title={`Verified in Knowledge Base: ${(doctor.kb_matched_docs || []).map((d) => d.title).join(", ")}`}
+                  className="ml-1.5 px-1.5 py-0.5 rounded bg-gt-primary-50 text-gt-primary text-[10px] font-semibold"
+                >
+                  KB
+                </span>
+              )}
             </span>
           </div>
           {doctor.is_late && doctor.duty_status !== "LATE" && (
